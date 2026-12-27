@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Thu, 24 Dec 2026 02:13:25 -0500
+Subject: [PATCH] vulkan: 4 rows per workgroup for BF16 mul_mat_vec on RDNA3
+
+Radeon 860M, 4 columns: 256x2048 25.2 to 17.9 us, 512x2048 40.7 to 31.8 us.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 1 +
+ tests/test-backend-ops.cpp           | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b084f3d8850d3e498f4ce4a68d8de009c953ec27..255bb304310686d0b6327f01c3ad0908ddbd6d8c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3820,6 +3820,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         if (is_rdna3_or_4) {
+             // measured on the Radeon 860M: with one column all are within 2%, with several the fuller workgroups win
+             switch (type) {
++                case GGML_TYPE_BF16:
+                 case GGML_TYPE_Q8_0:
+                 case GGML_TYPE_Q4_K:
+                 case GGML_TYPE_Q5_K: rows = 4; break;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 60841da594da5d4d525b0af3a494d59ca69af0c2..898ba5fd9d03880696b6e7401920293bd4984cc4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17446,7 +17446,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // dense matrices of Qwen4-35B-A3B in generation and speculative verification: -o MUL_MAT -p 'x5=1'
+     struct x5_shape { ggml_type type; int m; int k; };
+     for (const x5_shape & t : { x5_shape{GGML_TYPE_Q5_K, 12288, 2048}, {GGML_TYPE_Q4_K, 12288, 2048}, {GGML_TYPE_IQ4_XS, 12288, 2048},
+-                                {GGML_TYPE_Q5_K, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256}, {GGML_TYPE_Q8_0, 260, 8192}, {GGML_TYPE_Q2_K, 248320, 2048} }) {
++                                {GGML_TYPE_Q5_K, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256}, {GGML_TYPE_Q8_0, 260, 8192}, {GGML_TYPE_Q2_K, 248320, 2048}, {GGML_TYPE_Q6_K, 2048, 4096}, {GGML_TYPE_BF16, 512, 2048}, {GGML_TYPE_BF16, 256, 2048}, {GGML_TYPE_BF16, 8192, 2048} }) {
+         for (int n : {1, 2, 3, 4}) {
+             test_cases.emplace_back(new test_mul_mat(t.type, GGML_TYPE_F32, t.m, n, t.k, {1, 1}, {1, 1}));
+         }

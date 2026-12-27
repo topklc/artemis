@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Thu, 24 Dec 2026 14:02:43 -0500
+Subject: [PATCH] tests: expert mat-vec microbenchmark cases
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/test-backend-ops.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 898ba5fd9d03880696b6e7401920293bd4984cc4..92ba9f2dc90b2ea117690682a332c1d87aace0f9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17443,6 +17443,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // read bandwidth of a small and of a large matrix: -p 'k=1984'
++    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
++        for (int m : {1024, 8192, 32768, 131072}) {
++            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, 1, 1984, {1, 1}, {1, 1}));
++        }
++    }
++
++    // experts at generation size, 256 experts so that the weights do not stay in the cache
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS}) {
++        for (int n : {1, 2, 3}) {
++            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false,  512, n, 2048));
++            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 2048, n,  512));
++        }
++    }
++
+     // dense matrices of Qwen4-35B-A3B in generation and speculative verification: -o MUL_MAT -p 'x5=1'
+     struct x5_shape { ggml_type type; int m; int k; };
+     for (const x5_shape & t : { x5_shape{GGML_TYPE_Q5_K, 12288, 2048}, {GGML_TYPE_Q4_K, 12288, 2048}, {GGML_TYPE_IQ4_XS, 12288, 2048},
