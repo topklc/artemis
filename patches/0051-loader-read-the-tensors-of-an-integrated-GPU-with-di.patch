@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 17:04:24 -0500
+Subject: [PATCH] loader: read the tensors of an integrated GPU with direct I/O
+ into its buffers
+
+Loading through mmap needs the model in RAM twice, in the page cache and in the
+GPU buffers. When both don't fit, the kernel swaps out other programs and drops
+the pages that were just prefetched, and the copy reads them again one page
+fault at a time. The buffers of an integrated GPU are mapped, so 8 threads now
+read the file with O_DIRECT in pieces of 4 MiB and copy them there. Tensors that
+stay on the CPU are still mapped. If a file can't be opened with O_DIRECT,
+loading works as before. LLAMA_DIRECT_UPLOAD=0 turns it off.
+
+Cold start with 10 GB of other programs in RAM: 21.2 -> 7.2 s, swapped out
+8.3 -> 1.7 GB (one run each). Same greedy texts, also with --n-cpu-moe 4.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-model-loader.cpp | 208 +++++++++++++++++++++++++++++++++++++
+ src/llama-model-loader.h   |   5 +
+ 2 files changed, 213 insertions(+)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..806d36cc4f354045868a76b4c66f47427e9e41bb 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -8,13 +8,25 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <chrono>
+ #include <cinttypes>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
+ #include <future>
++#include <mutex>
+ #include <regex>
++#include <thread>
+ #include <unordered_set>
+ 
++#ifdef __linux__
++#include <cerrno>
++#include <cstdlib>
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -1588,8 +1600,179 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+     }
+ }
+ 
++// Loading an integrated GPU through mmap needs the model in RAM twice, once in the page cache and once in the GPU buffers.
++// When both don't fit, the kernel swaps out other programs, drops the pages that were just prefetched, and the copy reads
++// them again one page fault at a time. The buffers of these GPUs are mapped, so threads can read the file with direct I/O
++// and copy it into them, without the page cache. LLAMA_DIRECT_UPLOAD=0 turns it off.
++struct llama_model_loader::direct_reader {
++    static constexpr size_t ALIGN     = 4096;
++    static constexpr size_t CHUNK     = 4*1024*1024;
++    static constexpr int    N_THREADS = 8;
++
++    struct piece {
++        ggml_tensor * tensor;
++        int           fd;
++        size_t        file_offs;
++        size_t        tensor_offs;
++        size_t        size;
++    };
++
++    std::vector<int>   fds; // one per file
++    std::vector<piece> pieces;
++
++    ~direct_reader() {
++#ifdef __linux__
++        for (int fd : fds) {
++            close(fd);
++        }
++#endif
++    }
++
++    static bool is_igpu(ggml_backend_buffer_type_t buft) {
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU && !ggml_backend_buft_is_host(buft);
++    }
++
++    // nullptr if a file can't be opened for direct I/O
++    static std::shared_ptr<direct_reader> open_files(const llama_files & files) {
++#ifdef __linux__
++        auto res = std::make_shared<direct_reader>();
++        for (const auto & file : files) {
++            const int fd = open(file->path(), O_RDONLY | O_DIRECT | O_CLOEXEC);
++            if (fd == -1) {
++                return nullptr;
++            }
++            res->fds.push_back(fd);
++        }
++        return res;
++#else
++        GGML_UNUSED(files);
++        return nullptr;
++#endif
++    }
++
++    // split at multiples of CHUNK in the file, so only the ends of a tensor are unaligned
++    void add(ggml_tensor * tensor, uint16_t idx, size_t offs) {
++        const size_t end = offs + ggml_nbytes(tensor);
++        for (size_t cur = offs; cur < end; ) {
++            const size_t next = std::min(end, (cur/CHUNK + 1)*CHUNK);
++            pieces.push_back({ tensor, fds.at(idx), cur, cur - offs, next - cur });
++            cur = next;
++        }
++    }
++
++    static void read_piece(const piece & p, uint8_t * buf) {
++#ifdef __linux__
++        const size_t beg  = p.file_offs & ~(ALIGN - 1);
++        const size_t pad  = p.file_offs - beg;
++        const size_t need = pad + p.size;
++        const size_t want = GGML_PAD(need, ALIGN);
++        size_t got = 0;
++        while (got < need) {
++            const ssize_t n = pread(p.fd, buf + got, want - got, beg + got);
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            // a read that stops early can only be continued at an aligned offset
++            if (n <= 0 || (got + n < need && n % ALIGN != 0)) {
++                throw std::runtime_error(format("failed to read tensor '%s': %s", ggml_get_name(p.tensor),
++                        n < 0 ? strerror(errno) : "unexpected end of file"));
++            }
++            got += n;
++        }
++        ggml_backend_tensor_set(p.tensor, buf + pad, p.tensor_offs, p.size);
++#else
++        GGML_UNUSED(p);
++        GGML_UNUSED(buf);
++#endif
++    }
++
++    // returns false if cancelled by the callback, which only this thread calls
++    bool run(size_t size_done, size_t size_data, llama_progress_callback progress_callback, void * user_data) {
++        std::atomic<size_t>     next{0};
++        std::atomic<size_t>     bytes{0};
++        std::atomic<bool>       stop{false};
++        std::mutex              mutex;
++        std::condition_variable cv;
++        std::exception_ptr      error;
++        int                     n_running = 0;
++
++        auto work = [&]() {
++            try {
++                std::unique_ptr<uint8_t, void (*)(void *)> buf((uint8_t *) aligned_alloc(ALIGN, CHUNK + ALIGN), free);
++                if (!buf) {
++                    throw std::bad_alloc();
++                }
++                for (size_t i; !stop && (i = next++) < pieces.size(); ) {
++                    read_piece(pieces[i], buf.get());
++                    bytes += pieces[i].size;
++                }
++            } catch (...) {
++                std::lock_guard<std::mutex> lock(mutex);
++                if (!error) {
++                    error = std::current_exception();
++                }
++                stop = true;
++            }
++            std::lock_guard<std::mutex> lock(mutex);
++            n_running--;
++            cv.notify_all();
++        };
++
++        std::vector<std::thread> threads;
++        bool cancelled = false;
++        {
++            std::unique_lock<std::mutex> lock(mutex);
++            try {
++                for (int i = 0; i < N_THREADS; i++) {
++                    threads.emplace_back(work);
++                    n_running++;
++                }
++            } catch (const std::system_error &) {
++                // go on with the threads that did start
++                if (threads.empty()) {
++                    throw;
++                }
++            }
++            while (n_running > 0) {
++                cv.wait_for(lock, std::chrono::milliseconds(50));
++                if (progress_callback && !cancelled) {
++                    lock.unlock();
++                    if (!progress_callback((float) (size_done + bytes) / size_data, user_data)) {
++                        cancelled = true;
++                        stop = true;
++                    }
++                    lock.lock();
++                }
++            }
++        }
++        for (auto & t : threads) {
++            t.join();
++        }
++        pieces.clear();
++        if (error) {
++            std::rethrow_exception(error);
++        }
++        return !cancelled;
++    }
++};
++
+ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
++    const char * LLAMA_DIRECT_UPLOAD = getenv("LLAMA_DIRECT_UPLOAD");
++    if (use_mmap && prefetch && !check_tensors && !no_alloc && !(LLAMA_DIRECT_UPLOAD && atoi(LLAMA_DIRECT_UPLOAD) == 0)) {
++        for (const auto & [key, ctx] : ctx_map) {
++            if (!key.lazy && direct_reader::is_igpu(key.buft) && ggml_get_first_tensor(ctx.get())) {
++                direct = direct_reader::open_files(files);
++                break;
++            }
++        }
++        if (direct) {
++            // the tensors that stay in the mapping are prefetched by load_all_data()
++            prefetch = false;
++        }
++    }
++
+     if (use_mmap || lazy.any()) {
+         mappings.reserve(files.size());
+         mmaps_used.reserve(files.size());
+@@ -1861,6 +2044,23 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
++    std::unordered_set<const ggml_tensor *> loaded;
++    if (direct) {
++        for (ggml_tensor * cur : tensors) {
++            const auto * weight = get_weight(ggml_get_name(cur));
++            if (weight && cur->data && cur->buffer && !lazy.has(cur) && direct_reader::is_igpu(ggml_backend_buffer_get_type(cur->buffer))) {
++                direct->add(cur, weight->idx, weight->offs);
++                loaded.insert(cur);
++            }
++        }
++        if (!direct->run(size_done, size_data, progress_callback, progress_callback_user_data)) {
++            return false;
++        }
++        for (const ggml_tensor * cur : loaded) {
++            size_done += ggml_nbytes(cur);
++        }
++    }
++
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+@@ -1871,6 +2071,10 @@ bool llama_model_loader::load_all_data(
+             continue;
+         }
+ 
++        if (loaded.count(cur)) {
++            continue;
++        }
++
+         if (progress_callback) {
+             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                 return false;
+@@ -1885,6 +2089,10 @@ bool llama_model_loader::load_all_data(
+             const auto & mapping = mappings.at(weight->idx);
+             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+ 
++            if (direct && !lazy.has(cur)) {
++                llama_prefetch({ { data, n_size } });
++            }
++
+             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
+             ggml_backend_buffer_t buf_mmap = nullptr;
+             for (const auto & buf : bufs) {
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..3c10a408552f0d4aa1d447fb9772adf9d004e4de 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -12,6 +12,7 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <map>
++#include <memory>
+ #include <set>
+ #include <stdexcept>
+ #include <unordered_map>
+@@ -137,6 +138,10 @@ struct llama_model_loader {
+ 
+     size_t size_done = 0;
+     size_t size_data = 0;
++
++    // reads the tensors of an integrated GPU with direct I/O into its buffers, set up by init_mappings()
++    struct direct_reader;
++    std::shared_ptr<direct_reader> direct;
+     std::vector<std::pair<size_t, size_t>> mmaps_used;
+ 
+     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:

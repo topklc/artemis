@@ -19,7 +19,7 @@ PROMPTS_B = {
     'prose': 'Write an opinionated essay about why small towns lose their bookshops and whether anyone should care.',
     'think': 'My laptop on Linux wakes from suspend with no Wi-Fi about one time in five. Work out how to find the cause and what to try first.',
 }
-LONG_SOURCE = os.path.expanduser('~/models/llama.cpp/common/speculative.cpp')
+LONG_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), '../llama.cpp/common/speculative.cpp')
 
 
 def parse_args():

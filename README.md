@@ -3,9 +3,9 @@
 llama.cpp for **Qwen4-35B-A3B** (GSQ-RCO IQ3_XXS, with MTP drafts) on an **AMD Radeon 860M** (RDNA3, 8 CUs) with Vulkan.
 It generates 2.4 times as fast as llama.cpp with default options and 2.1 times as fast as with tuned options.
 
-This repository holds only the changes: 50 patches on top of llama.cpp `7de1119` (2026-12-10). The first 21 are
+This repository holds only the changes: 51 patches on top of llama.cpp `7de1119` (2026-12-10). The first 21 are
 [x5-engine](https://github.com/rrenz80/x5-engine) by rrenz80, made for the Radeon 890M and included unmodified. The names with `x5` in the
-code and the switches come from there. The last 29 are artemis.
+code and the switches come from there. The last 30 are artemis.
 
 ## Speed
 Qwen4-35B-A3B on the Radeon 860M, tok/s, 2026-12-27, plugged in:
@@ -56,7 +56,7 @@ LLAMA_X5_CACHE=CACHE_DIR llama.cpp/build/bin/llama-server -m MODEL.gguf --ple PL
 `LLAMA_X5_CACHE` is a folder for the 2-bit copy of the output head (161 MB, made on the first start).
 Stop the server before rebuilding.
 
-## What artemis changes on top of x5-engine (patches 22-50)
+## What artemis changes on top of x5-engine (patches 22-51)
 - `x5_mv.comp`: matrix-vector products for generation, 1 to 8 tokens at a time (experts up to 28, in groups of 4). It replaces the expert kernels of x5-engine and runs the experts (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, Q4_K) and the dense matrices (BF16, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS). An expert that several tokens of a batch use is read once. `GGML_VK_DISABLE_X5_MOE=1` turns the experts off, `GGML_VK_DISABLE_X5_MV=1` the dense matrices.
 - `x5_indexer.comp`, `x5_indexer_few.comp`: the block scores of the QSA layers. `GGML_VK_DISABLE_X5_INDEXER=1` turns them off.
 - `x5_fa_few.comp`: attention over the cell lists for a few tokens, and the lists of `x5_top_k_rows.comp` say which tokens see a cell, so `x5_fa_rows.comp` needs no mask.
@@ -74,6 +74,8 @@ Stop the server before rebuilding.
 - The draft head ranks only the first 98,304 tokens while the text has few others, and prompts compute only the part of the draft layer that is used.
 - Eight threads read the rows of the n-gram table ahead of a prompt, sorted, while the GPU works.
 - Context checkpoints reuse memory, and a thread makes the last copy.
+- Loading: eight threads read the GPU part of the model with direct I/O straight into GPU memory, without a second copy in RAM. Cold start with 10 GB of
+  other programs open: 21 -> 7 s. `LLAMA_DIRECT_UPLOAD=0` turns it off.
 - Test and timing cases for these shapes in `tests/test-backend-ops.cpp`. No engine effect.
 
 Known weakness: the Q4_K expert kernel takes up to 1.8 times as long as the stock one with 2 or 3 tokens. This model has Q4_K experts in one layer only,
@@ -88,7 +90,7 @@ git -C llama.cpp format-patch -N --zero-commit --no-signature --full-index --sta
 ## Layout
 ```
 setup.sh   download, patch, build
-patches/   0001-0021 x5-engine, 0022-0050 artemis
+patches/   0001-0021 x5-engine, 0022-0051 artemis
 docs/      results.md     measurements, draft settings, what was tried and dropped
            new-model.md   what to change to run another model at full speed
            x5/            the notes of x5-engine, engine.md lists the switches
