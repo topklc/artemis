@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sat, 26 Dec 2026 21:58:59 -0500
+Subject: [PATCH] vulkan: tuned expert kernels for batches of 9 to 32 tokens
+
+Batches of 9 to 32 tokens ran the experts on the stock kernels: the kernels of generation (x5_mv) stopped at 8 tokens and
+the tile of prompt processing (x5_moe) started at 33. Now x5_mv runs up to 20 tokens and x5_moe from 21 on.
+
+Reading a few new tokens after a cached beginning, 3 alternating pairs of runs, ms:
+  16 tokens 407 -> 279, 20: 436 -> 307, 24: 475 -> 344, 28: 510 -> 345, 36: 592 -> 380. 8 and 48: no change beyond noise.
+KLD against the old kernels 0.018 (20 tokens) and 0.021 (32 tokens), the old build differs from itself by 0.014 to 0.022
+between batch sizes. 27230 of 27230 op tests and stress.py pass.
+
+Lower limits for the dense tile (x5_mm) and the hyper-connection mix (x5_hc) were measured too and gained nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h |  2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp      | 44 ++++++++++++++++-------
+ tests/test-backend-ops.cpp                | 11 ++++++
+ 3 files changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index f32e577be5a2c0a1d18dda255cd3116e615f4ce2..98ed8d1794ac0dec271604a1b55b508a42302cf0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -110,7 +110,7 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
+ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in = nullptr);
+ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+-bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx);
++bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ 
+ // flash-attn
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b17a80e65c9b020f2a9a3fc11b3c1f6310ac3ffe..e207634c99ee5a4f6da39f2260b4b5f74afa00a4 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -369,6 +369,10 @@ static bool vk_instance_initialized = false;
+ 
+ vk_instance_t vk_instance;
+ 
++// experts: up to this many tokens the kernels of generation (x5_mv.comp, 4 tokens per dispatch) beat the tile of
++// prompt processing (x5_moe.comp), which takes over above it
++static constexpr int64_t X5_MV_ID_MAX_TOKENS = 20;
++
+ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context * ctx, const vk_buffer &buf, const VkDeviceSize offset) {
+     const VkDeviceSize range = std::min(VkDeviceSize{buf->size - offset},
+                                         VkDeviceSize{ctx->device->properties.limits.maxStorageBufferRange});
+@@ -8075,7 +8079,7 @@ static vk_pipeline ggml_vk_x5_moe_pipeline(const ggml_backend_vk_context * cctx,
+     const uint32_t kpad = ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
+     const bool aligned = ne10 == kpad && ne01 > 8 && nei1 > 8;
+ 
+-    if (!aligned || nei1 <= 32 || ne00 % 512 != 0 || ne01 % pipeline->wg_denoms[0] != 0) {
++    if (!aligned || nei1 <= (uint64_t) X5_MV_ID_MAX_TOKENS || ne00 % 512 != 0 || ne01 % pipeline->wg_denoms[0] != 0) {
+         return nullptr;
+     }
+     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
+@@ -10067,6 +10071,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     ctx->prealloc_split_k_need_sync = true;
+ }
+ 
++// index of K in pipeline_x5_mv_id, -1 without one
++static int ggml_vk_x5_mv_id_k(int64_t k) {
++    return k == 512 ? 0 : k == 1024 ? 1 : k == 2048 ? 2 : -1;
++}
++
+ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -10128,10 +10137,11 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+         // Fall back to f16 dequant mul mat
+         dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
+         quantize_y = false;
+-        if (src1->type == GGML_TYPE_F32 && (ne00 == 512 || ne00 == 1024 || ne00 == 2048) &&
++        const int x5_k = ggml_vk_x5_mv_id_k(ne00);
++        if (src1->type == GGML_TYPE_F32 && x5_k >= 0 &&
+             ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+             ne01 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+-            const auto & pipelines = ctx->device->pipeline_x5_mv_id[src0->type][ne00 == 512 ? 0 : ne00 == 1024 ? 1 : 2];
++            const auto & pipelines = ctx->device->pipeline_x5_mv_id[src0->type][x5_k];
+             x5 = pipelines[0] != nullptr ? pipelines : nullptr;
+         }
+     }
+@@ -10334,14 +10344,24 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+     }
+ }
+ 
+-static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
++static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
+     const ggml_tensor * ids = dst->src[2];
+-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
++    if (ids->ne[1] > 8) {
++        // Q4_K stays out: its kernel is slower than the stock one with 2 or 3 tokens in the last dispatch
++        const int k = ggml_vk_x5_mv_id_k(src0->ne[0]);
++        return ids->ne[1] <= X5_MV_ID_MAX_TOKENS && k >= 0 && src0->type != GGML_TYPE_Q4_K &&
++               device->pipeline_x5_mv_id[src0->type][k][0] != nullptr && src1->type == GGML_TYPE_F32 &&
++               ggml_vk_dim01_contiguous(src0) && ggml_vk_dim01_contiguous(src1) &&
++               ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
++               (uint64_t) src0->ne[1] <= device->properties.limits.maxComputeWorkGroupCount[0];
++    }
++    return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+ }
+ 
+-bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
+-    return ggml_vk_use_mul_mat_vec_id(cgraph->nodes[node_idx]);
++bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    return ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph->nodes[node_idx]);
+ }
+ 
+ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+@@ -10351,7 +10371,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_tensor * src2 = dst->src[2];
+     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
+     bool folded = false;
+-    if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
++    if (ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
+         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
+         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[3]);
+     } else {
+@@ -17632,7 +17652,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         }
+         if (x5_tile) {
+             // many tokens: the x5_moe tile multiplies the weights where it stores D
+-            if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
++            if (ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
+                 return false;
+             }
+             if (mmid->src[3] != nullptr) {
+@@ -17660,7 +17680,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+             return ggml_vk_x5_moe_pipeline(ctx, mmid->src[0], mmid->src[1], mmid->src[2], mmid, false) != nullptr;
+         }
+         // mat-vec only
+-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
++        if (!ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
+             return false;
+         }
+         // shaders assume the types match
+@@ -17695,7 +17715,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+             return false;
+         }
+         // mat-vec only
+-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
++        if (!ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
+             return false;
+         }
+         // shaders assume the types match
+@@ -20050,7 +20070,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                     }
+                 }
+                 if (op->op == GGML_OP_MUL_MAT_ID) {
+-                    if (!ggml_vk_use_mul_mat_vec_id(op)) {
++                    if (!ggml_vk_use_mul_mat_vec_id(device, op)) {
+                         const ggml_tensor * ids = op->src[2];
+                         // Shaders store row IDs as uint16_t slot and token indices.
+                         if (ids->ne[0] > int64_t(UINT16_MAX) + 1 || ids->ne[1] > int64_t(UINT16_MAX) + 1) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7f7d264562f638e2f1c9c3f7bdfa2cbceeef27c2..0ccb202476116638cd9b1a3f9fb4a6c8d8013003 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13705,6 +13705,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 16, 8, false, 2048, 4, 512, 1, true));
+     }
+ 
++    // both sides of the switch from x5_mv.comp to the x5_moe tile at 20 tokens, with a partly filled dispatch or tile
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M, GGML_TYPE_Q4_K}) {
++        for (int n : {9, 15, 20, 21, 32}) {
++            for (int n_mats : {16, 128}) {
++                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, n_mats, 8, true,  64,  n, 2048));
++                test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, n_mats, 8, false, 192, n, 512, 1, true));
++                test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32, n_mats, 8, true, 64, n, 2048));
++            }
++        }
++    }
++
+     // experts with many tokens, the x5_moe tile
+     for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M, GGML_TYPE_Q4_K}) {
+         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, true,  512,  64, 2048));

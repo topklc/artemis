@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 11:06:39 -0500
+Subject: [PATCH] qwen4exp, vulkan: score the candidates directly from the
+ quantized rows
+
+The exact scores of the 256 candidates unpacked their rows of the output matrix
+to memory first and multiplied them afterwards. The internal op
+"ggml_internal_rows_dot" does both in one step. The sampler of a draft gets only
+the candidates instead of the scores of 98,304 tokens.
+
+Round of generation -348 +- 43 us (1261 rounds, same texts). The scores change
+only by rounding (at most 5e-6 in log-probability).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cpu/ops.cpp                     | 39 +++++++++
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  8 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 54 +++++++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  1 +
+ .../vulkan-shaders/x5_rows_dot.comp           | 85 +++++++++++++++++++
+ src/llama-graph.cpp                           |  8 +-
+ src/llama-graph.h                             |  1 +
+ src/models/qwen4exp.cpp                       | 23 ++++-
+ tests/test-backend-ops.cpp                    | 51 +++++++++++
+ 10 files changed, 264 insertions(+), 7 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_rows_dot.comp
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index b4f20a779fa56bff66895d537dcb65dc41d53c64..214fd7c9e6d7f892d03c3227b8f5ab4513625513 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12362,6 +12362,44 @@ static void ggml_compute_forward_internal_saxpy(
+     }
+ }
+ 
++// "ggml_internal_rows_dot": a [n_embd, n_rows], ids I32 [k, n], b F32 [n_embd, n] -> F32 [k, n]: dot(a[ids[i, c]], b[c])
++static void ggml_compute_forward_rows_dot(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * a   = dst->src[0];
++    const ggml_tensor * ids = dst->src[1];
++    const ggml_tensor * b   = dst->src[2];
++
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(ids, dst) && b->ne[0] == a->ne[0] && b->ne[1] == ids->ne[1]);
++
++    const int64_t n_embd   = a->ne[0];
++    const auto    to_float = ggml_get_type_traits(a->type)->to_float;
++    GGML_ASSERT(to_float != nullptr);
++
++    std::vector<float> row(n_embd);
++
++    const int64_t n  = ggml_nelements(dst);
++    const int64_t i0 = n*params->ith/params->nth;
++    const int64_t i1 = n*(params->ith + 1)/params->nth;
++
++    for (int64_t i = i0; i < i1; i++) {
++        const int64_t k  = i%dst->ne[0];
++        const int64_t c  = i/dst->ne[0];
++        const int32_t id = *(const int32_t *) ((const char *) ids->data + c*ids->nb[1] + k*ids->nb[0]);
++        GGML_ASSERT(id >= 0 && id < a->ne[1]);
++
++        to_float((const char *) a->data + id*a->nb[1], row.data(), n_embd);
++        const float * x = (const float *) ((const char *) b->data + c*b->nb[1]);
++
++        double sum = 0.0;
++        for (int64_t e = 0; e < n_embd; e++) {
++            sum += (double) row[e]*x[e];
++        }
++        *(float *) ((char *) dst->data + c*dst->nb[1] + k*dst->nb[0]) = (float) sum;
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+@@ -12370,6 +12408,7 @@ static const struct {
+ } ggml_internal_ops[] = {
+     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
++    { "ggml_internal_rows_dot",   ggml_compute_forward_rows_dot       },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 86665b060d8bb5b574519f40cee882838ccedaa9..5b4a210dc38df70cd7952997b51a208e6eefb186 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -825,6 +825,14 @@ struct vk_op_topk_push_constants {
+     uint32_t last_pass;
+ };
+ 
++struct vk_op_x5_rows_dot_push_constants {
++    uint32_t n_embd;
++    uint32_t k;
++    uint32_t i_offset;
++    uint32_t b_offset;
++    uint32_t d_offset;
++};
++
+ struct vk_op_topk_radix_push_constants {
+     uint32_t ncols;
+     uint32_t k;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2e1d98fccf0a4ec71a36a71a52748c0ee7f16c8c..ac8f78b0c63e11ee925bbbb4a09e87943d0e9f66 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1068,6 +1068,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
+     vk_pipeline pipeline_topk_radix_f32;
+     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
++    vk_pipeline pipeline_x5_rows_dot;       // the internal op "ggml_internal_rows_dot"
+     vk_pipeline pipeline_topk_block_max;    // long rows: the maxima of blocks of 32 values
+     vk_pipeline pipeline_topk_radix_blocks; // long rows: top-k of the best blocks
+     vk_pipeline pipeline_sum_rows_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9ab5a769f5e9d747ca1270ee1ebb6f4eead3c4d5..92826696825f3b2b1635ddf6e37a80afc8e61538 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4648,6 +4648,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
+ 
++                if (device->subgroup_size == 64) {
++                    ggml_vk_create_pipeline2(device, device->pipeline_x5_rows_dot, "x5_rows_dot_q6_k", x5_rows_dot_q6_k_len, x5_rows_dot_q6_k_data, "main", 4, sizeof(vk_op_x5_rows_dot_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++                }
++
+                 // maxima of the blocks, the best k blocks, the best k of their values
+                 if (device->uma && device->architecture == vk_device_architecture::AMD_RDNA3) {
+                     ggml_vk_create_pipeline(device, device->pipeline_topk_block_max, "topk_block_max_f32", topk_block_max_f32_len, topk_block_max_f32_data, "main", 2, sizeof(vk_op_topk_radix_push_constants), {64, 1, 1}, {64}, 1, true);
+@@ -9663,6 +9667,45 @@ static bool ggml_vk_is_top_k_rows(const ggml_tensor * t) {
+     return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
+ }
+ 
++static bool ggml_vk_is_rows_dot(const ggml_tensor * t) {
++    const char * id = ggml_internal_op_id(t);
++    return id != nullptr && strcmp(id, "ggml_internal_rows_dot") == 0;
++}
++
++static bool ggml_vk_rows_dot_supported(const vk_device & device, const ggml_tensor * op) {
++    const ggml_tensor * a   = op->src[0];
++    const ggml_tensor * ids = op->src[1];
++    const ggml_tensor * b   = op->src[2];
++    return device->pipeline_x5_rows_dot != nullptr && a->type == GGML_TYPE_Q6_K && a->ne[0] <= 4096 &&
++        ggml_is_contiguous(a) && ggml_is_contiguous(ids) && ggml_is_contiguous(b) && ggml_is_contiguous(op) &&
++        ggml_nbytes(a) <= device->properties.limits.maxStorageBufferRange;
++}
++
++// the internal op "ggml_internal_rows_dot": a, ids, b -> dot(a[ids[i, c]], b[c])
++static void ggml_vk_rows_dot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * a   = dst->src[0];
++    const ggml_tensor * ids = dst->src[1];
++    const ggml_tensor * b   = dst->src[2];
++
++    vk_pipeline pipeline = ctx->device->pipeline_x5_rows_dot;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, a);
++    const vk_subbuffer i_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b,   true);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    const vk_op_x5_rows_dot_push_constants pc = {
++        (uint32_t) a->ne[0],
++        (uint32_t) dst->ne[0],
++        get_misalign_bytes(ctx, ids) / (uint32_t) sizeof(int32_t),
++        get_misalign_bytes(ctx, b)   / (uint32_t) sizeof(float),
++        get_misalign_bytes(ctx, dst) / (uint32_t) sizeof(float),
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, i_buf, b_buf, d_buf }, pc,
++        { (uint32_t) CEIL_DIV(dst->ne[0], (int64_t) 16), (uint32_t) dst->ne[1], 1 });
++}
++
+ // the internal op "ggml_internal_top_k_rows": top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
+ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+     const ggml_tensor * top_k  = dst->src[0];
+@@ -16753,7 +16796,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         break;
+ 
+     case GGML_OP_CUSTOM:
+-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
++        if (ggml_vk_is_rows_dot(node)) {
++            ggml_vk_rows_dot(ctx, compute_ctx, node);
++        } else {
++            ggml_vk_top_k_rows(ctx, compute_ctx, node);
++        }
+ 
+         break;
+ 
+@@ -21132,7 +21179,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             }
+         case GGML_OP_CUSTOM:
+             {
+-                // internal ops: the cell lists of the k-pool attention
++                // internal ops: products with a few rows of a matrix, the cell lists of the k-pool attention
++                if (ggml_vk_is_rows_dot(op)) {
++                    return ggml_vk_rows_dot_supported(device, op);
++                }
+                 static const bool disable_top_k_rows = getenv("GGML_VK_DISABLE_TOP_K_ROWS") != nullptr;
+                 if (disable_top_k_rows || !ggml_vk_is_top_k_rows(op)) {
+                     return false;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d942d1ab72e8fe32b17d41ef9d0089b9ba310133..de7cc93e1bb7280a4f3c28b3b153d3d1f36a4c11 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1125,6 +1125,7 @@ void process_shaders() {
+     string_to_spv("topk_argsort_f32", "topk_argsort.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_nary_search_f32", "topk_nary_search.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
++    string_to_spv("x5_rows_dot_q6_k", "x5_rows_dot.comp", {{"DATA_A_Q6_K", "1"}, {"A_TYPE", "block_q6_K"}, {"A_TYPE_PACKED16", "block_q6_K_packed16"}});
+     string_to_spv("topk_block_max_f32", "topk_block_max.comp", {});
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_rows_dot.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_rows_dot.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3408adb1d675355afe7afee9d029ddc1b6f99355
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_rows_dot.comp
+@@ -0,0 +1,85 @@
++#version 450
++
++// x5: the products of a few rows of a Q6_K matrix with a vector: dst[i, c] = dot(a[ids[i, c]], b[c])
++// GET_ROWS would unpack the rows to memory first
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : enable
++#extension GL_KHR_shader_subgroup_arithmetic : enable
++
++#include "types.glsl"
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in; // 4 subgroups of 64
++
++layout (binding = 0) readonly buffer A {A_TYPE_PACKED16 data_a[];}; // [n_embd, n_rows]
++layout (binding = 1) readonly buffer I {int   data_i[];};           // [k, n]
++layout (binding = 2) readonly buffer B {float data_b[];};           // [n_embd, n]
++layout (binding = 3) writeonly buffer D {float data_d[];};          // [k, n]
++
++layout (push_constant) uniform parameter {
++    uint n_embd;
++    uint k;
++    uint i_offset;
++    uint b_offset;
++    uint d_offset;
++} p;
++
++#define MAX_EMBD 4096
++#define ROWS_PER_GROUP 16
++
++shared float b[MAX_EMBD];
++
++int scale(uint ib, uint i) {
++    return int(bitfieldExtract(int(data_a[ib].scales[i / 2]), int(i % 2) * 8, 8));
++}
++
++void main() {
++    const uint col  = gl_WorkGroupID.y;
++    const uint lane = gl_SubgroupInvocationID;
++
++    for (uint i = gl_LocalInvocationIndex; i < p.n_embd; i += gl_WorkGroupSize.x) {
++        b[i] = data_b[p.b_offset + col * p.n_embd + i];
++    }
++    barrier();
++
++    const uint n_blocks = p.n_embd / 256;
++
++    // One subgroup per row. 16 bits of ql have the low bits of the values j, j + 1, j + 64 and j + 65 of a half block,
++    // a subgroup reads the 64 of them that a block has.
++    const uint half_block = lane / 32;
++    const uint w     = lane % 32;
++    const uint j     = 2 * w;
++    const uint shift = w < 16 ? 0 : 2;
++
++    for (uint r = gl_SubgroupID; r < ROWS_PER_GROUP; r += gl_NumSubgroups) {
++        const uint i = gl_WorkGroupID.x * ROWS_PER_GROUP + r;
++        if (i >= p.k) {
++            break;
++        }
++        const uint row = uint(data_i[p.i_offset + col * p.k + i]) * n_blocks;
++
++        float sum = 0.0;
++        [[unroll]] for (uint n = 0; n < MAX_EMBD / 256; ++n) {
++            if (n >= n_blocks) {
++                break;
++            }
++            const uint ib = row + n;
++            const uint ql = uint(data_a[ib].ql[half_block * 32 + w]);
++            const uint qh = uint(data_a[ib].qh[half_block * 16 + w % 16]) >> shift;
++
++            const vec2 v0 = vec2(int( (ql        & 0xF) | (( qh        & 3) << 4)) - 32,
++                                 int(((ql >>  8) & 0xF) | (((qh >>  8) & 3) << 4)) - 32);
++            const vec2 v1 = vec2(int(((ql >>  4) & 0xF) | (((qh >>  4) & 3) << 4)) - 32,
++                                 int( (ql >> 12)        | (((qh >> 12) & 3) << 4)) - 32);
++
++            const uint s = half_block * 8 + j / 16;
++            const uint o = n * 256 + half_block * 128 + j;
++            sum += float(data_a[ib].d) * (float(scale(ib, s    )) * dot(v0, vec2(b[o     ], b[o +  1])) +
++                                          float(scale(ib, s + 4)) * dot(v1, vec2(b[o + 64], b[o + 65])));
++        }
++        sum = subgroupAdd(sum);
++        if (subgroupElect()) {
++            data_d[p.d_offset + col * p.k + i] = sum;
++        }
++    }
++}
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 095a28201414ea78bc93de7ca0c4ebd58ee739ac..2cc0db908f40f2b45af52a73815d2003e8a67efe 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1622,6 +1622,7 @@ void llm_graph_result::reset() {
+     t_inp_tokens  = nullptr;
+     t_inp_embd    = nullptr;
+     t_logits      = nullptr;
++    t_logits_ids  = nullptr;
+     t_top_ids     = nullptr;
+     t_top_logits  = nullptr;
+     t_fix_logits  = nullptr;
+@@ -4825,11 +4826,16 @@ void llm_graph_context::build_sampling() const {
+             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+ 
++            ggml_tensor * ids_seq = nullptr;
++            if (ggml_tensor * ids = res->t_logits_ids) {
++                ids_seq = ggml_view_1d(ctx0, ids, ids->ne[0], row * ids->nb[1]);
++            }
++
+             struct llama_sampler_data data = {
+                 /*.logits       =*/ logits_seq,
+                 /*.probs        =*/ nullptr,
+                 /*.sampled      =*/ nullptr,
+-                /*.candidates   =*/ nullptr,
++                /*.candidates   =*/ ids_seq,
+             };
+ 
+             assert(sampler->iface->backend_apply);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 80c22c10f8e529c57b5573be14bfd42b52384ee7..df2f06be7d59cbd3024d2d2a63ec9e5e001d675d 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1059,6 +1059,7 @@ public:
+     ggml_tensor * t_inp_tokens  = nullptr;
+     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+     ggml_tensor * t_logits      = nullptr;
++    ggml_tensor * t_logits_ids  = nullptr; // I32, the tokens of t_logits if it has only candidates, for backend samplers
+ 
+     // candidates that a model has found for the logits, see llama_get_logits_top_ith()
+     ggml_tensor * t_top_ids     = nullptr; // I32 [n_top, n_outputs]
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index c5ef2552141284107c2af7b779e7608995a32222..07adb941dc4a4da297f4dc302a3711ab34659abc 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -381,13 +381,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_x5_output(ggml_tensor * cur, in
+     ggml_tensor * ids = ggml_top_k(ctx0, lo, k); // [k, n_out]
+     cb(ids, "x5_output_ids", -1);
+ 
+-    ggml_tensor * rows = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, ids, k*n_out)); // [n_embd, k*n_out]
+-    rows = ggml_reshape_3d(ctx0, rows, cur->ne[0], k, n_out);
+-    cb(rows, "x5_output_rows", -1);
++    ggml_tensor * hi = nullptr; // [k, n_out]
++    if (model.output->type == GGML_TYPE_Q6_K) {
++        // the products directly from the quantized rows, see ggml_compute_forward_rows_dot in ggml-cpu/ops.cpp
++        ggml_tensor * args[] = { model.output, ids, ggml_reshape_2d(ctx0, cur, cur->ne[0], n_out) };
++        hi = ggml_custom_4d(ctx0, GGML_TYPE_F32, k, n_out, 1, 1, args, 3,
++                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_rows_dot"));
++    } else {
++        ggml_tensor * rows = ggml_get_rows(ctx0, model.output, ggml_reshape_1d(ctx0, ids, k*n_out)); // [n_embd, k*n_out]
++        rows = ggml_reshape_3d(ctx0, rows, cur->ne[0], k, n_out);
++        cb(rows, "x5_output_rows", -1);
+ 
+-    ggml_tensor * hi = ggml_mul_mat(ctx0, rows, ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, n_out)); // [k, 1, n_out]
++        hi = ggml_mul_mat(ctx0, rows, ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, n_out));
++        hi = ggml_reshape_2d(ctx0, hi, k, n_out);
++    }
+     cb(hi, "x5_output_hi", -1);
+ 
++    if (part) {
++        // the sampler of a draft only needs the candidates
++        res->t_logits_ids = ids;
++        return hi;
++    }
++
+     ggml_tensor * out = ggml_set_rows(ctx0,
+             ggml_reshape_3d(ctx0, lo, 1, n_vocab, n_out),
+             ggml_reshape_3d(ctx0, hi, 1, k,       n_out), ids);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d40547a61e727eeb754152c2d9a2c61a6d756256..56442bc9b46669d30a4c6895450d30659786efbb 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12212,6 +12212,51 @@ struct test_internal_saxpy : public test_case {
+     }
+ };
+ 
++// GGML_OP_CUSTOM: the internal op "ggml_internal_rows_dot", products with a few rows of a matrix
++struct test_internal_rows_dot : public test_case {
++    const ggml_type type;
++    const int64_t   n_embd;
++    const int64_t   n_rows;
++    const int64_t   k;
++    const int64_t   n;
++
++    std::string vars() override { return VARS_TO_STR5(type, n_embd, n_rows, k, n); }
++
++    double max_nmse_err() override { return 1e-6; }
++
++    test_internal_rows_dot(ggml_type type = GGML_TYPE_Q6_K, int64_t n_embd = 2048, int64_t n_rows = 1000, int64_t k = 256, int64_t n = 1)
++        : type(type), n_embd(n_embd), n_rows(n_rows), k(k), n(n) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, n_embd, n_rows);
++        ggml_set_name(a, "a");
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, n);
++        ggml_set_name(ids, "ids");
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
++        ggml_set_name(b, "b");
++
++        ggml_tensor * args[] = { a, ids, b };
++        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, k, n, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_rows_dot"));
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I32) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (auto & v : data) {
++                    v = rand() % n_rows;
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++            } else if (!ggml_is_view_op(t->op)) {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_SOLVE_TRI
+ struct test_solve_tri : public test_case {
+     const ggml_type              type;
+@@ -16385,6 +16430,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+ 
++    for (int64_t n : {1, 4, 7}) {
++        test_cases.emplace_back(new test_internal_rows_dot(GGML_TYPE_Q6_K, 2048, 1000, 256, n));
++        test_cases.emplace_back(new test_internal_rows_dot(GGML_TYPE_Q6_K, 4096,  300,  40, n));
++        test_cases.emplace_back(new test_internal_rows_dot(GGML_TYPE_Q6_K,  256,   10,   3, n));
++    }
++
+     // long rows, in blocks on some devices
+     for (int nrows : {1, 4, 9}) {
+         for (bool ties : {false, true}) {

@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 05:28:34 -0500
+Subject: [PATCH] spec: the draft head ranks only the common tokens while the
+ text allows it
+
+A draft pass takes 3.7 ms, 2.0 of them in the output head with its 248,320
+rows. The first 96k tokens cover 99.7% or more of English text and code, so
+that a guess does not need the others: the draft ranks only those, unless
+more than 8 of the last 128 tokens are others. That is the case for other
+languages, 8% (Spanish) to 36% (Russian) of their tokens are above.
+
+The target verifies every draft, the text does not change. 860M, 18 pairs:
+44.8 -> 47.4 tokens/s, +5.9% +- 0.7%, 2.22 -> 2.21 tokens per pass. Turkish,
+German, Russian, Chinese and French: +0.2% +- 0.6%.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/speculative.cpp  | 21 +++++++++++++++++++++
+ include/llama.h         |  4 ++++
+ src/llama-context.cpp   |  8 ++++++++
+ src/llama-context.h     |  1 +
+ src/llama-cparams.h     |  1 +
+ src/llama-graph.h       |  2 +-
+ src/models/models.h     |  2 +-
+ src/models/qwen4exp.cpp | 23 ++++++++++++++++++-----
+ 8 files changed, 55 insertions(+), 7 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e79fe0119a096fb6c37ae4241aa75ac059e15ef2..8bee42dbbac198c4461f01292635df76e6e80c17 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2102,6 +2102,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    // x5: the token ids below 96k cover nearly all of English text and code, but only 64 to 92% of other languages.
++    // The draft head ranks only those tokens while the last ones of the text have few others, see llama_set_nextn_n_vocab
++    static constexpr llama_token X5_N_VOCAB = 96*1024;
++
++    bool x5_all_vocab = false;
++
++    void x5_set_vocab(const common_speculative_draft_params_vec & dparams) {
++        size_t n_max_other = 0;
++        for (const auto & dp : dparams) {
++            if (dp.drafting && dp.prompt) {
++                const auto end = dp.prompt->end();
++                const auto beg = end - std::min<size_t>(128, dp.prompt->size());
++                n_max_other = std::max<size_t>(n_max_other, std::count_if(beg, end, [](llama_token id) { return id >= X5_N_VOCAB; }));
++            }
++        }
++        // a change builds the graphs again
++        x5_all_vocab = n_max_other > (x5_all_vocab ? 4 : 8);
++        llama_set_nextn_n_vocab(params.ctx_dft, x5_all_vocab ? 0 : X5_N_VOCAB);
++    }
++
+     void x5_clear_tail(llama_seq_id seq_id) {
+         x5_tails[seq_id].ids.clear();
+         x5_tails[seq_id].h.clear();
+@@ -2503,6 +2523,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
++        x5_set_vocab(dparams);
+ 
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+diff --git a/include/llama.h b/include/llama.h
+index c0f7671d061ce92f3091aa4eb6aa6d590f27536b..52e1594563c168b517a2921da0ad835093d12792 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1197,6 +1197,10 @@ extern "C" {
+     // chain multiple trained NextN heads. Default 0 (first head).
+     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+ 
++    // Let the output head of an MTP context rank only the first n_vocab tokens, 0 for all (default). It is a hint, that only
++    // the models with a head for it follow, and only for outputs with a backend sampler: there are no logits of the others
++    LLAMA_API void llama_set_nextn_n_vocab(struct llama_context * ctx, int32_t n_vocab);
++
+     // Get all nextn embeddings, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index dcb43d9bddc4e540bfefd762a7278e9968a56d5c..297c479347ef412e4c25747ecf5669a54bdf8c3d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1759,6 +1759,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+ 
++void llama_context::set_nextn_n_vocab(int32_t n_vocab) {
++    cparams.nextn_n_vocab = n_vocab;
++}
++
+ void llama_context::set_causal_attn(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -4893,6 +4897,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+     ctx->set_nextn_layer_offset(offset);
+ }
+ 
++void llama_set_nextn_n_vocab(llama_context * ctx, int32_t n_vocab) {
++    ctx->set_nextn_n_vocab(n_vocab);
++}
++
+ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+     if (!ctx) {
+         return nullptr;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 17712bad2a377d404a213575f2eac63a8d8fbcc3..3d5e1fc1e376fab7a8e8d0f2212ad41595f04ba5 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -138,6 +138,7 @@ struct llama_context {
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
+     void set_nextn_layer_offset(int32_t offset);
++    void set_nextn_n_vocab(int32_t n_vocab);
+     void set_causal_attn(bool value);
+ 
+     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 096c3d887caac8273ebf87337e3c21f794e0bcd4..ba2ca4d4a205042933510d51f25c078d5a213f72 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -21,6 +21,7 @@ struct llama_cparams {
+     int32_t  n_threads_batch; // number of threads to use for batch processing
+ 
+     int32_t  nextn_layer_offset = 0;
++    int32_t  nextn_n_vocab      = 0; // tokens that the MTP head ranks, 0 for all
+ 
+     float rope_freq_base;
+     float rope_freq_scale;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index e8603b26a4ccd144752ed5f3a9fe4feddf5276ec..a8bbb3d91f433dc0f2900f320f0e9413fa6336a1 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -982,7 +982,7 @@ struct llm_graph_params {
+         }
+ 
+         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
+-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
++        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset || cparams.nextn_n_vocab != other.cparams.nextn_n_vocab) {
+             return false;
+         }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 2e8e173c927feabcff402391f872854ac2629775..24d7d6162e2d7c2a16d6b03a456720e9e5da5a4f 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3164,7 +3164,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
+         };
+ 
+-        ggml_tensor * build_x5_output(ggml_tensor * cur, int k);
++        ggml_tensor * build_x5_output(ggml_tensor * cur, int k, int64_t n_rank = 0);
+ 
+         hc_mix build_hc_mix(
+                     ggml_tensor * x,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 0a7f98289696ecd5270910608db445f11aeb2dc5..3470630168ec3db9ccfb164112deb93e3b4a554c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -358,15 +358,21 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+ 
+ // x5: the low-bit copy of the output matrix ranks the vocabulary, the real matrix scores the first k tokens.
+ // The other tokens keep the approximate logits, so that samplers and grammars still see the whole vocabulary.
+-ggml_tensor * llama_model_qwen4exp::graph::build_x5_output(ggml_tensor * cur, int k) {
++// With n_rank only the first n_rank tokens are ranked, and the result has only their logits: enough for a draft.
++ggml_tensor * llama_model_qwen4exp::graph::build_x5_output(ggml_tensor * cur, int k, int64_t n_rank) {
+     const int64_t n_out   = cur->ne[1];
+-    const int64_t n_vocab = model.output->ne[1];
++    const bool    part    = n_rank > k && n_rank < model.output->ne[1];
++    const int64_t n_vocab = part ? n_rank : model.output->ne[1];
+ 
+     if (!model.x5_output_lo || k < 0 || n_out < 1 || n_out > model.x5_output_rows || !loras->empty() || getenv("LLAMA_X5_HEAD_EXACT")) {
+         return build_lora_mm(model.output, cur);
+     }
+ 
+-    ggml_tensor * lo = ggml_mul_mat(ctx0, model.x5_output_lo, cur); // [n_vocab, n_out]
++    ggml_tensor * w_lo = model.x5_output_lo;
++    if (part) {
++        w_lo = ggml_view_2d(ctx0, w_lo, w_lo->ne[0], n_vocab, w_lo->nb[1], 0);
++    }
++    ggml_tensor * lo = ggml_mul_mat(ctx0, w_lo, cur); // [n_vocab, n_out]
+     cb(lo, "x5_output_lo", -1);
+     if (k == 0) {
+         return lo;
+@@ -386,7 +392,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_x5_output(ggml_tensor * cur, in
+             ggml_reshape_3d(ctx0, lo, 1, n_vocab, n_out),
+             ggml_reshape_3d(ctx0, hi, 1, k,       n_out), ids);
+ 
+-    if (model.x5_output_fix) {
++    if (model.x5_output_fix && !part) {
+         const int64_t n_fix = model.x5_output_fix->ne[1];
+         ggml_tensor * fx  = ggml_mul_mat(ctx0, model.x5_output_fix, cur); // [n_fix, n_out]
+         ggml_tensor * ids_fix = ggml_view_2d(ctx0, model.x5_output_fix_ids, n_fix, n_out, model.x5_output_fix_ids->nb[1], 0);
+@@ -718,7 +724,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_x5_output(cur, model.x5_output_k_mtp);
++    // without a backend sampler the logits of all tokens go to the host
++    bool sampled = true;
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        for (int32_t s = 0; ubatch.output[i] && s < ubatch.n_seq_id[i]; ++s) {
++            sampled = sampled && samplers.count(ubatch.seq_id[i][s]) > 0;
++        }
++    }
++    cur = build_x5_output(cur, model.x5_output_k_mtp, sampled ? cparams.nextn_n_vocab : 0);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

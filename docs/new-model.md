@@ -78,15 +78,18 @@ It prints every operation with type, shape, count and time. It runs operations o
 | Type | K covered now |
 |---|---|
 | BF16, Q2_K | 2048 |
-| Q8_0 | 256, 512 |
+| Q8_0 | 256, 512, 2048 |
 | Q4_K, Q5_K, IQ4_XS | 2048, 4096 |
 | Q6_K | 4096 |
+
+They take 1 to 8 tokens, 6 or 7 for some types with K = 4096. `ggml_vk_x5_mul_mat_parts()` splits 9 to 16 tokens into two calls (BF16 with up to
+512 rows: up to 32 tokens).
 
 The number of rows does not matter. What to change:
 
 - **Same type, K = 256, 512, 1024, 2048 or 4096:** one line in the table. For example, a model with embedding 1024 and Q4_K:
-  `X5_MV_CREATE(GGML_TYPE_Q4_K, q4_k, 2, 256, 128, 1, 1, 4)`. The arguments are type, shader name, log2(K / 256), weights per invocation (64 for
-  Q8_0, 128 for BF16, 256 for the others), invocations (128 or 256), rows per invocation (1 or 2), and the first and last number of tokens.
+  `X5_MV_CREATE(GGML_TYPE_Q4_K, q4_k, 2, 256, 128, 16, 1, 6)`. The arguments are type, shader name, log2(K / 256), weights per invocation (64 for
+  Q8_0, 128 for BF16, 256 for the others), invocations (128 or 256), blocks of rows per workgroup, and the first and last number of tokens.
   K / weights per invocation has to be 2, 4, 8 or 16.
 - **IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M as dense type:** the decoder exists. Add the name to the `x5_mv_` list in `GEN` and a line to the table.
   Tried with IQ3_S and K = 2048: correct results, speed not measured.
@@ -97,8 +100,9 @@ The number of rows does not matter. What to change:
   `subgroupClusteredAdd`, which only knows powers of two, and the table is indexed by log2(K). The row sum has to go through shared memory, and the
   table and its lookup in `ggml_vk_get_dequantize_mul_mat_vec` have to store K itself. This is the most valuable change for such a model.
 
-Measure 128 against 256 invocations and 1 against 2 rows for each new entry, the best choice differs by type and K. Keep an entry only if it beats
-the stock kernel: IQ4_XS and K = 4096 lost with 128 invocations and won with 256.
+Measure 128 against 256 invocations and 1, 8, 16 and 32 blocks for each new entry, the best choice differs by type and K. A block is
+invocations / (K / weights per invocation) rows. More blocks copy the vectors to shared memory less often, and the next block loads while one is
+computed. Keep an entry only if it beats the stock kernel: IQ4_XS and K = 4096 lost with 128 invocations and won with 256.
 
 ### Prompts: `ggml_vk_x5_mm_pipeline()` in `VK`, shader `SH/x5_mm.comp`
 

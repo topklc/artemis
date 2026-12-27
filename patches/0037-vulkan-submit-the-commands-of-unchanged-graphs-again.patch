@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 02:24:28 -0500
+Subject: [PATCH] vulkan: submit the commands of unchanged graphs again
+
+Generation computes the same few graphs over and over, but the commands were
+recorded again for every pass: 6.3 ms of CPU time, a part of which the GPU
+waits for.
+
+The second time a graph (cgraph->uid) is computed, its commands now go to a
+command pool and descriptor sets of their own, and from then on they are only
+submitted again. Up to 16 graphs are kept, the least recently used one is
+replaced. A recording is not used if it contains copies that depend on the
+data of the run, or if a buffer was freed since. Off with the perf logger,
+debug utils, serialized submissions and an async transfer queue, or with
+GGML_VK_DISABLE_GRAPH_REPLAY=1.
+
+ms per pass -1.11% +- 0.50%, tok/s +1.14% +- 0.51% (18 pairs), same text.
+CPU time per pass outside the wait 8.1 -> 3.0 ms.
+Logits the same as without replay (batches of 4 and 512), going back to
+checkpoints too. Stress test ok, test-backend-ops 27248/27248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  36 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 215 ++++++++++++++++++++++-
+ 2 files changed, 250 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 5309f080f99f4ed2c176a5ccfa519e859ce4e015..d20f2256f658af686a619f7f805fb6ceb097f20a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -354,6 +354,9 @@ struct vk_command_pool {
+ 
+     vk_queue *q;
+ 
++    // false: the command buffers can be submitted again
++    bool one_time = true;
++
+     size_t buffers_in_use() const {
+         return std::count_if(cmd_buffers.begin(), cmd_buffers.end(),
+             [](const auto& cb) { return cb.in_use; });
+@@ -1426,6 +1429,31 @@ class vk_perf_logger {
+     uint32_t print_count {};
+ };
+ 
++// The commands of a graph that is computed again and again, see ggml_vk_replay_graph.
++struct vk_graph_record {
++    uint64_t uid {}; // of the graph, 0: not valid
++    int      n_nodes {};
++    uint64_t total_flops {};
++    uint64_t last_use {};
++    uint64_t destroy_count {}; // device->buffer_destroy_count, the commands use the handles of the buffers
++    bool     in_flight {};
++
++    std::vector<vk::CommandBuffer> cmd_buffers;
++    size_t n_ready {}; // submitted together with the almost_ready fence
++    std::vector<vk_staging_memset> memsets;
++
++    bool ok {}; // while recording: nothing found that keeps the commands from being used again
++
++    // these replace the ones of the backend context while recording
++    vk_command_pool cmd_pool;
++    std::vector<vk::DescriptorPool> descriptor_pools;
++    std::vector<vk::DescriptorSet> descriptor_sets;
++    std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
++    uint64_t descriptor_set_bindings_destroy_count {};
++    uint32_t descriptor_set_idx {};
++    uint32_t pipeline_descriptor_set_requirements {};
++};
++
+ struct ggml_backend_vk_context {
+     std::string name;
+ 
+@@ -1482,6 +1510,14 @@ struct ggml_backend_vk_context {
+     vk_command_pool compute_cmd_pool;
+     vk_command_pool transfer_cmd_pool;
+ 
++    std::vector<std::unique_ptr<vk_graph_record>> graph_records;
++    vk_graph_record * recording {};
++    uint64_t graph_record_uses {};
++    std::array<uint64_t, 32> graph_uids_seen {};
++    size_t graph_uids_seen_idx {};
++    // submitted recorded commands, the unsynced_nodes lists do not cover them
++    bool replay_unsynced {};
++
+     // number of additional consecutive nodes that are being fused with the
+     // node currently being processed
+     int num_additional_fused_ops {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 039d16d72253d4c6728221f4f70925d429edafdd..c68021c76e38e8938b3b20645e7385ff776a3440 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7308,7 +7308,7 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
+ static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
+     vk_submission s;
+     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
+-    if (one_time) {
++    if (one_time && p.one_time) {
+         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+     } else {
+         s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
+@@ -16687,6 +16687,18 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+     vk_context subctx = ctx->tensor_ctxs[tensor_idx].lock();
+ 
++    if (ctx->recording) {
++        // the copies depend on the data of this run
++        ctx->recording->ok = ctx->recording->ok && subctx->in_memcpys.empty() && subctx->out_memcpys.empty();
++        ctx->recording->memsets.insert(ctx->recording->memsets.end(), subctx->memsets.begin(), subctx->memsets.end());
++        for (const auto & seq : subctx->seqs) {
++            for (const auto & submission : seq) {
++                ctx->recording->ok = ctx->recording->ok && submission.wait_semaphores.empty() && submission.signal_semaphores.empty();
++                ctx->recording->cmd_buffers.push_back(submission.buffer->buf);
++            }
++        }
++    }
++
+     // Only run if ctx hasn't been submitted yet
+     if (!subctx->seqs.empty()) {
+ #ifdef GGML_VULKAN_CHECK_RESULTS
+@@ -16707,6 +16719,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
+             ggml_vk_submit(subctx, ctx->almost_ready_fence);
+             ctx->almost_ready_fence_pending = true;
++            if (ctx->recording) {
++                ctx->recording->n_ready = ctx->recording->cmd_buffers.size();
++            }
+         } else {
+             ggml_vk_submit(subctx, {});
+         }
+@@ -16731,6 +16746,15 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
++    // everything submitted is done
++    for (auto & rec : ctx->graph_records) {
++        rec->in_flight = false;
++    }
++    ctx->replay_unsynced = false;
++    if (ctx->recording) {
++        ctx->recording->ok = false;
++    }
++
+     ctx->prealloc_y_last_pipeline_used = {};
+     ctx->prealloc_y_last_tensor_used = nullptr;
+     ctx->prealloc_y_last_k_padded = false;
+@@ -16806,6 +16830,14 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->descriptor_sets.clear();
+     ctx->descriptor_set_bindings.clear();
+ 
++    for (auto & rec : ctx->graph_records) {
++        for (auto & pool : rec->descriptor_pools) {
++            ctx->device->device.destroyDescriptorPool(pool);
++        }
++        rec->cmd_pool.destroy(ctx->device->device);
++    }
++    ctx->graph_records.clear();
++
+     ctx->compute_cmd_pool.destroy(ctx->device->device);
+     if (ctx->device->async_use_transfer_queue) {
+         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
+@@ -18558,6 +18590,168 @@ static int32_t find_first_set(uint32_t x) {
+     return ret;
+ }
+ 
++// Generation computes the same few graphs over and over, and recording their commands takes several ms of CPU time per
++// pass, a part of which the GPU waits for. So the second time a graph is computed, its commands go to a command pool and
++// descriptor sets of their own, and from then on they are only submitted again.
++// The uid of a graph changes whenever the scheduler splits or allocates it again.
++static constexpr size_t VK_MAX_GRAPH_RECORDS = 16;
++
++static bool ggml_vk_can_replay_graph(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
++#ifdef GGML_VULKAN_CHECK_RESULTS
++    return false;
++#endif
++    static const bool disabled = getenv("GGML_VK_DISABLE_GRAPH_REPLAY") != nullptr;
++
++    return !disabled && cgraph->uid != 0 &&
++        !vk_perf_logger_enabled && !vk_enable_sync_logger && !vk_instance.debug_utils_support &&
++        !ctx->device->serialize_submissions && !ctx->device->async_use_transfer_queue;
++}
++
++// Submit the commands that are waiting in the compute context, the copies of the inputs of a graph.
++static bool ggml_vk_submit_compute_ctx(ggml_backend_vk_context * ctx) {
++    if (ctx->compute_ctx.expired()) {
++        return true;
++    }
++    vk_context compute_ctx = ctx->compute_ctx.lock();
++    if (!compute_ctx->out_memcpys.empty()) {
++        return false; // done by ggml_vk_synchronize
++    }
++    ggml_vk_ctx_end(compute_ctx);
++    for (auto & cpy : compute_ctx->in_memcpys) {
++        memcpy(cpy.dst, cpy.src, cpy.n);
++    }
++    for (auto & mset : compute_ctx->memsets) {
++        memset(mset.dst, mset.val, mset.n);
++    }
++    compute_ctx->in_memcpys.clear();
++    compute_ctx->memsets.clear();
++    ggml_vk_submit(compute_ctx, {});
++    ctx->submit_pending = true;
++    ctx->compute_ctx.reset();
++    return true;
++}
++
++static void ggml_vk_wait_for_record(ggml_backend_vk_context * ctx, const vk_graph_record & rec) {
++    if (rec.in_flight) {
++        ggml_vk_synchronize(ctx);
++        ggml_vk_graph_cleanup(ctx);
++    }
++}
++
++// Submit the recorded commands of the graph, false if there are none.
++static bool ggml_vk_replay_graph(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
++    const auto it = std::find_if(ctx->graph_records.begin(), ctx->graph_records.end(), [&](const auto & rec) {
++        return rec->uid == cgraph->uid && rec->n_nodes == cgraph->n_nodes;
++    });
++    if (it == ctx->graph_records.end()) {
++        return false;
++    }
++
++    vk_graph_record & rec = **it;
++    if (rec.destroy_count != ctx->device->buffer_destroy_count.load(std::memory_order_acquire)) {
++        rec.uid = 0;
++        return false;
++    }
++    if (!ggml_vk_submit_compute_ctx(ctx)) {
++        return false;
++    }
++    ggml_vk_wait_for_record(ctx, rec);
++
++    for (auto & mset : rec.memsets) {
++        memset(mset.dst, mset.val, mset.n);
++    }
++
++    const auto submit = [&](size_t first, size_t last, vk::Fence fence) {
++        const vk::SubmitInfo info(0, nullptr, nullptr, (uint32_t) (last - first), rec.cmd_buffers.data() + first);
++        ctx->device->compute_queue->handle->submit(info, fence);
++    };
++    size_t n_submitted = 0;
++    if (!ctx->almost_ready_fence_pending && rec.n_ready > 0) {
++        submit(0, rec.n_ready, ctx->almost_ready_fence);
++        ctx->almost_ready_fence_pending = true;
++        n_submitted = rec.n_ready;
++    }
++    if (n_submitted < rec.cmd_buffers.size()) {
++        submit(n_submitted, rec.cmd_buffers.size(), {});
++    }
++
++    ctx->submit_pending = true;
++    ctx->replay_unsynced = true;
++    ctx->last_total_flops = rec.total_flops;
++    rec.in_flight = true;
++    rec.last_use = ++ctx->graph_record_uses;
++    return true;
++}
++
++// Exchange the command pool and the descriptor sets of the context and the record.
++static void ggml_vk_swap_record(ggml_backend_vk_context * ctx, vk_graph_record & rec) {
++    std::swap(ctx->compute_cmd_pool,                      rec.cmd_pool);
++    std::swap(ctx->descriptor_pools,                      rec.descriptor_pools);
++    std::swap(ctx->descriptor_sets,                       rec.descriptor_sets);
++    std::swap(ctx->descriptor_set_bindings,               rec.descriptor_set_bindings);
++    std::swap(ctx->descriptor_set_bindings_destroy_count, rec.descriptor_set_bindings_destroy_count);
++    std::swap(ctx->descriptor_set_idx,                    rec.descriptor_set_idx);
++    std::swap(ctx->pipeline_descriptor_set_requirements,  rec.pipeline_descriptor_set_requirements);
++}
++
++// Record the commands of the graph if it was computed before.
++static void ggml_vk_record_graph_begin(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
++    if (std::find(ctx->graph_uids_seen.begin(), ctx->graph_uids_seen.end(), cgraph->uid) == ctx->graph_uids_seen.end()) {
++        ctx->graph_uids_seen[ctx->graph_uids_seen_idx++ % ctx->graph_uids_seen.size()] = cgraph->uid;
++        return;
++    }
++    if (!ggml_vk_submit_compute_ctx(ctx)) {
++        return;
++    }
++
++    if (ctx->graph_records.size() < VK_MAX_GRAPH_RECORDS) {
++        ctx->graph_records.push_back(std::make_unique<vk_graph_record>());
++        ctx->graph_records.back()->cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
++        ctx->graph_records.back()->cmd_pool.one_time = false;
++    } else {
++        std::iter_swap(ctx->graph_records.end() - 1, std::min_element(ctx->graph_records.begin(), ctx->graph_records.end(),
++            [](const auto & a, const auto & b) { return a->last_use < b->last_use; }));
++    }
++    vk_graph_record & rec = *ctx->graph_records.back();
++    ggml_vk_wait_for_record(ctx, rec);
++    ggml_vk_command_pool_cleanup(ctx->device, rec.cmd_pool);
++
++    rec.uid           = 0;
++    rec.ok            = true;
++    rec.n_ready       = 0;
++    rec.destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
++    rec.cmd_buffers.clear();
++    rec.memsets.clear();
++    rec.descriptor_set_idx = 0;
++    rec.pipeline_descriptor_set_requirements = 0;
++
++    ggml_vk_swap_record(ctx, rec);
++    ctx->recording = &rec;
++
++    // the commands can follow any others later
++    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
++    ggml_vk_sync_buffers(ctx, compute_ctx);
++    ctx->unsynced_nodes_written.clear();
++    ctx->unsynced_nodes_read.clear();
++    ctx->replay_unsynced = false;
++}
++
++static void ggml_vk_record_graph_end(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, uint64_t total_flops) {
++    vk_graph_record & rec = *ctx->recording;
++    ctx->recording = nullptr;
++    ggml_vk_swap_record(ctx, rec);
++
++    rec.in_flight   = true;
++    rec.n_nodes     = cgraph->n_nodes;
++    rec.total_flops = total_flops;
++    rec.last_use    = ++ctx->graph_record_uses;
++    // a scratch buffer that had to grow was replaced, and the commands before that use the old one
++    if (rec.ok && ctx->compute_ctx.expired() && !rec.cmd_buffers.empty() &&
++        rec.destroy_count == ctx->device->buffer_destroy_count.load(std::memory_order_acquire)) {
++        rec.uid = cgraph->uid;
++    }
++}
++
+ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+@@ -18574,6 +18768,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     // closed when the function returns
+     ggml_vk_debug_label queue_dbg(ctx->device->compute_queue->handle.get(), "ggml_backend_vk_graph_compute");
+ 
++    if (ggml_vk_can_replay_graph(ctx, cgraph)) {
++        if (ggml_vk_replay_graph(ctx, cgraph)) {
++            if (!ctx->device->support_async) {
++                ggml_vk_synchronize(ctx);
++            }
++            return GGML_STATUS_SUCCESS;
++        }
++        ggml_vk_record_graph_begin(ctx, cgraph);
++    }
++    if (ctx->replay_unsynced) {
++        vk_context sync_ctx = ggml_vk_get_compute_ctx(ctx);
++        ggml_vk_sync_buffers(ctx, sync_ctx);
++        ctx->replay_unsynced = false;
++    }
++
+     ctx->prealloc_size_add_rms_partials_offset = 0;
+     ctx->do_add_rms_partials = false;
+     ctx->do_add_rms_partials_offset_calculation = false;
+@@ -19131,6 +19340,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     ctx->last_total_flops = total_flops;
+ 
++    if (ctx->recording) {
++        ggml_vk_record_graph_end(ctx, cgraph, total_flops);
++    }
++
+     if (vk_perf_logger_enabled) {
+         // End the command buffer and submit/wait
+         GGML_ASSERT(!ctx->compute_ctx.expired());

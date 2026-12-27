@@ -1,0 +1,818 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 04:44:30 -0500
+Subject: [PATCH] vulkan: several blocks of rows per workgroup for the products
+ of 1-8 tokens
+
+A workgroup of x5_mv.comp copied its vectors to shared memory for only 8 to
+64 rows, and waited for its weights afterwards. Now it computes up to 32
+blocks of rows with one copy, and loads the next block while it computes one.
+This is a loop on purpose: unrolled, the code does not fit into the 32 KB of
+the instruction cache and is 2 to 7 times slower.
+
+The grid of the 2 bit types is in shared memory as bytes: as f16 pairs, IQ2_S
+needed 33,024 bytes, so that only one workgroup fit into a compute unit.
+Several rows per invocation are gone, one is enough now. Q8_0 with 2048
+columns also uses the shader.
+
+860M, GPU time of a pass with 4 tokens: 58.1 -> 50.3 ms, with 1 token 35.0 ->
+34.8 ms. Generation with drafts, 18 pairs: 41.2 -> 44.6 tokens/s, +8.8% +-
+2.5%. Follow-ups of 4, 6 and 8 tokens: -12%, -14%, -17%.
+
+The products with Q8_0 and 2048 columns round their vectors to half precision
+like the others. KL divergence against batches of 512, 6144 tokens: batches
+of 4 0.0252 +- 0.0020 before and 0.0257 +- 0.0018 after, batches of 8 0.0262
++- 0.0017 and 0.0249 +- 0.0018.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  66 +--
+ .../src/ggml-vulkan/vulkan-shaders/x5_mv.comp | 468 ++++++++++--------
+ tests/test-backend-ops.cpp                    |   2 +-
+ 3 files changed, 289 insertions(+), 247 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9449d52da24be9dba62e73f8cc9e255f06a55455..e3cb0c76808278f99f8a768326ca24afdaf9f3ff 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3808,49 +3808,59 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     // experts over a few tokens, see x5_mv.comp
+     if (is_rdna3_or_4 && device->subgroup_size == 64 && use_subgroups && device->subgroup_clustered && device->fp16 && getenv("GGML_VK_DISABLE_X5_MOE") == nullptr) {
+-        // K = 512 << i, one row per invocation, or R of K = 2048 with more than one token
+-#define X5_MV_ID_CREATE(TYPE, TSTR, R) \
++        // K = 512 << i
++#define X5_MV_ID_CREATE(TYPE, TSTR) \
+         for (uint32_t i = 0; i < 3; ++i) { \
+             const uint32_t lanes = 2u << i; \
+             for (uint32_t n = 1; n <= 4; ++n) { \
+-                const uint32_t rows = 256 / lanes * (i == 2 && n > 1 ? R : 1); \
++                const uint32_t wg     = i == 0 || n == 1 ? 128 : 256; \
++                const uint32_t blocks = 8; \
++                const uint32_t rows   = wg / lanes * blocks; \
+                 const std::string name = "x5_mv_id_" #TSTR "_k" + std::to_string(512u << i) + "_n" + std::to_string(n); \
+-                ggml_vk_create_pipeline2(device, device->pipeline_x5_mv_id[TYPE][i][n - 1], name, x5_mv_id_ ## TSTR ## _len, x5_mv_id_ ## TSTR ## _data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rows, 1, 1}, {256, rows, n, lanes}, 1, true, true, 64); \
++                ggml_vk_create_pipeline2(device, device->pipeline_x5_mv_id[TYPE][i][n - 1], name, x5_mv_id_ ## TSTR ## _len, x5_mv_id_ ## TSTR ## _data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rows, 1, 1}, {wg, rows, n, lanes, blocks}, 1, true, true, 64); \
+             } \
+         }
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ3_S,   iq3_s,   1)
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs, 1)
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ2_S,   iq2_s,   2)
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ2_XS,  iq2_xs,  1)
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs, 1)
+-        X5_MV_ID_CREATE(GGML_TYPE_IQ1_M,   iq1_m,   1)
+-        X5_MV_ID_CREATE(GGML_TYPE_Q4_K,    q4_k,    1)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ3_S,   iq3_s)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ2_S,   iq2_s)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ2_XS,  iq2_xs)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs)
++        X5_MV_ID_CREATE(GGML_TYPE_IQ1_M,   iq1_m)
++        X5_MV_ID_CREATE(GGML_TYPE_Q4_K,    q4_k)
+ #undef X5_MV_ID_CREATE
+     }
+ 
+     // dense matrices over a few tokens, see x5_mv.comp. Only the shapes and numbers of vectors where it beats the shaders below
+     if (is_rdna3_or_4 && device->subgroup_size == 64 && use_subgroups && device->fp16 && device->subgroup_clustered && getenv("GGML_VK_DISABLE_X5_MV") == nullptr) {
+-        // K = 256 << K_LOG, UNIT weights and R rows for each of WG invocations, N_MIN to N_MAX vectors
+-#define X5_MV_CREATE(TYPE, TSTR, K_LOG, UNIT, WG, R, N_MIN, N_MAX) \
++        // K = 256 << K_LOG, UNIT weights for each of WG invocations, BLOCKS blocks of rows, N_MIN to N_MAX vectors
++#define X5_MV_CREATE(TYPE, TSTR, K_LOG, UNIT, WG, BLOCKS, N_MIN, N_MAX) \
+         for (uint32_t n = N_MIN; n <= N_MAX; ++n) { \
+             const uint32_t lanes = (256u << K_LOG) / UNIT; \
+-            const uint32_t rows  = WG / lanes * R; \
++            const uint32_t rows  = WG / lanes * BLOCKS; \
+             const std::string name = "x5_mv_" #TSTR "_k" + std::to_string(256u << K_LOG) + "_n" + std::to_string(n); \
+-            ggml_vk_create_pipeline2(device, device->pipeline_x5_mv[TYPE][K_LOG][n - 1], name, x5_mv_ ## TSTR ## _len, x5_mv_ ## TSTR ## _data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {WG, rows, n, lanes}, 1, true, true, 64); \
+-        }
+-        X5_MV_CREATE(GGML_TYPE_BF16,   bf16,   3, 128, 128, 1, 1, 8)
+-        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   0,  64, 128, 2, 1, 8)
+-        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   1,  64, 256, 1, 1, 8)
+-        X5_MV_CREATE(GGML_TYPE_Q2_K,   q2_k,   3, 256, 128, 2, 1, 8)
+-        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   3, 256, 128, 1, 1, 8)
+-        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 1, 1, 2)
+-        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 2, 3, 8)
+-        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 256, 1, 1, 8)
++            ggml_vk_create_pipeline2(device, device->pipeline_x5_mv[TYPE][K_LOG][n - 1], name, x5_mv_ ## TSTR ## _len, x5_mv_ ## TSTR ## _data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {WG, rows, n, lanes, BLOCKS}, 1, true, true, 64); \
++        }
++        X5_MV_CREATE(GGML_TYPE_BF16,   bf16,   3, 128, 128,  1, 1, 4)
++        X5_MV_CREATE(GGML_TYPE_BF16,   bf16,   3, 128, 256,  1, 5, 8)
++        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   0,  64, 256,  1, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   1,  64, 256,  1, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   3,  64, 256,  8, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q2_K,   q2_k,   3, 256, 128, 16, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   3, 256, 128, 16, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 32, 1, 4)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 16, 5, 6)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 128, 32, 1, 4)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 128, 16, 5, 6)
++        // more vectors leave room for only one workgroup per compute unit
++        X5_MV_CREATE(GGML_TYPE_Q2_K,   q2_k,   3, 256, 256, 16, 7, 8)
++        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   3, 256, 256, 16, 7, 8)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 256, 16, 7, 8)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 256, 16, 7, 8)
+         // more vectors of 4096 do not fit into the shared memory
+-        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   4, 256, 256, 1, 1, 6)
+-        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   4, 256, 256, 1, 1, 6)
+-        X5_MV_CREATE(GGML_TYPE_Q6_K,   q6_k,   4, 256, 256, 1, 1, 7)
+-        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 4, 256, 256, 1, 1, 7)
++        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   4, 256, 256, 16, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   4, 256, 256, 16, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q6_K,   q6_k,   4, 256, 256, 16, 1, 7)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 4, 256, 256, 16, 1, 7)
+ #undef X5_MV_CREATE
+     }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
+index e726d379f7218edcf62dd80fd526cb7005879331..9a2679e265ac11def0afdcc0325914a1a86c5b2f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
+@@ -7,22 +7,23 @@
+ // Matrix-vector product on RDNA3, wave64, for the matrices of qwen4exp in generation: the dense ones over up to 8 vectors,
+ // and with MUL_MAT_ID the experts over up to 4 tokens. Tokens that follow each other share a part of their experts,
+ // a workgroup computes its expert for all tokens that use it.
+-// Every invocation owns one unit of 256 weights (Q8_0: 64) in each of R rows and loads them all at once, so that neighbor
+-// invocations read neighbor bytes. One row per invocation reads the same bytes at half the speed.
++// Every invocation owns one unit of 256 weights (Q8_0: 64) of a row and loads it at once, neighbor invocations read neighbor bytes.
+ // The vectors are in shared memory, that limits the waves in flight: they have half precision, and several waves share them.
++// For the same reason a workgroup computes REPS blocks of rows with one copy of the vectors, and loads the next block while it
++// computes one. This must stay a loop: unrolled, the code does not fit into the instruction cache.
+ 
+ #include "mul_mat_vec_base.glsl"
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in; // 128 or 256
+ 
+ layout(constant_id = 3) const uint LANES = 8; // units of a row
++layout(constant_id = 4) const uint REPS  = 1; // blocks of rows, one after the other
+ 
+ layout(binding = 0, std430) readonly buffer A32 { uint a32[]; };
+ 
+-const uint LANE_ROWS = BLOCK_SIZE / LANES;   // rows that the workgroup computes side by side
+-const uint R         = NUM_ROWS / LANE_ROWS; // rows per invocation
++const uint LANE_ROWS = BLOCK_SIZE / LANES; // rows of a block, computed side by side
+ 
+-// UNIT weights in UNITW words. decode(r, g) unpacks 32 of them into q[r], group g of row r, in pairs of half precision
++// UNIT weights in UNITW words. decode(g) unpacks group g of 32 weights into q, in pairs of half precision
+ // floats: weights 0 and 2, 1 and 3 of every four, or with PAIR_16 the weights i and i + 16. They are divided by 256, so that sums of 16
+ // products cannot overflow, and stand for 256 * d * q + m, with d and m per 16 weights; m is only used with HAS_MIN.
+ // BF16 has no scale that bounds the weights, it computes with full precision
+@@ -33,9 +34,9 @@ const uint R         = NUM_ROWS / LANE_ROWS; // rows per invocation
+ #define VAL2 f16vec2
+ #define UNPACK_VAL2 unpackFloat2x16
+ #endif
+-VAL2 q[R][16];
+-vec2 d[R];
+-vec2 m[R];
++VAL2 q[16];
++vec2 d;
++vec2 m;
+ 
+ // two unsigned integers below 256 in the bytes 0 and 2: with the exponent of 4 the unit of the last place is 1 / 256
+ f16vec2 pair(const uint v, const float16_t offset) {
+@@ -45,47 +46,47 @@ f16vec2 pair(const uint v, const float16_t offset) {
+ #if defined(DATA_A_BF16)
+ const uint UNIT  = 128;
+ const uint UNITW = 64;
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     [[unroll]] for (uint i = 0; i < 8; ++i) {
+-        const uvec2 v = uvec2(w[r][16 * g + 2 * i], w[r][16 * g + 2 * i + 1]);
+-        q[r][2 * i]     = uintBitsToFloat(v << 16);
+-        q[r][2 * i + 1] = uintBitsToFloat(v & 0xFFFF0000u);
++        const uvec2 v = uvec2(w[16 * g + 2 * i], w[16 * g + 2 * i + 1]);
++        q[2 * i]     = uintBitsToFloat(v << 16);
++        q[2 * i + 1] = uintBitsToFloat(v & 0xFFFF0000u);
+     }
+-    d[r] = vec2(1.0 / 256.0);
++    d = vec2(1.0 / 256.0);
+ }
+ #elif defined(DATA_A_Q8_0)
+ const uint UNIT  = 64; // two blocks of 34 bytes: scale (f16), 32 weights
+ const uint UNITW = 17;
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     [[unroll]] for (uint i = 0; i < 8; ++i) {
+         // the scale moves the weights of the first block two bytes off the words
+-        const uint v = (g == 0 ? (w[r][i] >> 16) | (w[r][i + 1] << 16) : w[r][9 + i]) ^ 0x80808080u;
+-        q[r][2 * i]     = pair(v & 0x00FF00FFu, 4.5hf);
+-        q[r][2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.5hf);
++        const uint v = (g == 0 ? (w[i] >> 16) | (w[i + 1] << 16) : w[9 + i]) ^ 0x80808080u;
++        q[2 * i]     = pair(v & 0x00FF00FFu, 4.5hf);
++        q[2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.5hf);
+     }
+-    d[r] = vec2(g == 0 ? unpackHalf2x16(w[r][0]).x : unpackHalf2x16(w[r][8]).y);
++    d = vec2(g == 0 ? unpackHalf2x16(w[0]).x : unpackHalf2x16(w[8]).y);
+ }
+ #elif defined(DATA_A_Q2_K)
+ #define HAS_MIN
+ const uint UNIT  = 256; // scales[16] (4 bit scale, 4 bit minimum), qs[64], d and dmin (f16)
+ const uint UNITW = 21;
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     // each half of the unit has 32 bytes, that hold the weights i, i + 32, i + 64 and i + 96 of the half
+     [[unroll]] for (uint i = 0; i < 8; ++i) {
+-        const uint v = w[r][4 + 8 * (g / 4) + i];
+-        q[r][2 * i]     = pair((v >> (2 * (g % 4))) & 0x00030003u, 4.0hf);
+-        q[r][2 * i + 1] = pair((v >> (2 * (g % 4) + 8)) & 0x00030003u, 4.0hf);
+-    }
+-    const uint sc = w[r][g / 2] >> (16 * (g % 2));
+-    const vec2 dm = unpackHalf2x16(w[r][20]);
+-    d[r] =  dm.x * vec2(sc & 0xF, (sc >> 8) & 0xF);
+-    m[r] = -dm.y * vec2((sc >> 4) & 0xF, (sc >> 12) & 0xF);
++        const uint v = w[4 + 8 * (g / 4) + i];
++        q[2 * i]     = pair((v >> (2 * (g % 4))) & 0x00030003u, 4.0hf);
++        q[2 * i + 1] = pair((v >> (2 * (g % 4) + 8)) & 0x00030003u, 4.0hf);
++    }
++    const uint sc = w[g / 2] >> (16 * (g % 2));
++    const vec2 dm = unpackHalf2x16(w[20]);
++    d =  dm.x * vec2(sc & 0xF, (sc >> 8) & 0xF);
++    m = -dm.y * vec2((sc >> 4) & 0xF, (sc >> 12) & 0xF);
+ }
+ #elif defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+ #define HAS_MIN
+@@ -97,92 +98,92 @@ const uint QS    = 12;
+ const uint UNITW = 36;
+ const uint QS    = 4;
+ #endif
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     [[unroll]] for (uint i = 0; i < 8; ++i) {
+-        uint v = (w[r][QS + 8 * (g / 2) + i] >> (4 * (g % 2))) & 0x0F0F0F0Fu;
++        uint v = (w[QS + 8 * (g / 2) + i] >> (4 * (g % 2))) & 0x0F0F0F0Fu;
+ #if defined(DATA_A_Q5_K)
+-        v |= ((w[r][4 + i] >> g) & 0x01010101u) << 4;
++        v |= ((w[4 + i] >> g) & 0x01010101u) << 4;
+ #endif
+-        q[r][2 * i]     = pair(v & 0x00FF00FFu, 4.0hf);
+-        q[r][2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.0hf);
++        q[2 * i]     = pair(v & 0x00FF00FFu, 4.0hf);
++        q[2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.0hf);
+     }
+     // the last four scales and minimums have their upper two bits in the bytes of the first four
+     const uint s = 8 * (g % 4);
+     uint sc, mn;
+     if (g < 4) {
+-        sc = (w[r][1] >> s) & 0x3F;
+-        mn = (w[r][2] >> s) & 0x3F;
++        sc = (w[1] >> s) & 0x3F;
++        mn = (w[2] >> s) & 0x3F;
+     } else {
+-        sc = ((w[r][3] >> s) & 0xF) | (((w[r][1] >> (s + 6)) & 3) << 4);
+-        mn = ((w[r][3] >> (s + 4)) & 0xF) | (((w[r][2] >> (s + 6)) & 3) << 4);
++        sc = ((w[3] >> s) & 0xF) | (((w[1] >> (s + 6)) & 3) << 4);
++        mn = ((w[3] >> (s + 4)) & 0xF) | (((w[2] >> (s + 6)) & 3) << 4);
+     }
+-    const vec2 dm = unpackHalf2x16(w[r][0]);
+-    d[r] = vec2( dm.x * float(sc));
+-    m[r] = vec2(-dm.y * float(mn));
++    const vec2 dm = unpackHalf2x16(w[0]);
++    d = vec2( dm.x * float(sc));
++    m = vec2(-dm.y * float(mn));
+ }
+ #elif defined(DATA_A_Q6_K)
+ #define UNALIGNED
+ const uint UNIT  = 256; // ql[128], qh[64], 16 scales, d (f16)
+ const uint BLKB  = 210;
+ const uint UNITW = 53;
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void align_block(const uint r, const bool odd) {
++void align_block(const bool odd) {
+     [[unroll]] for (uint i = 0; i < UNITW; ++i) {
+-        w[r][i] = odd ? (w[r][i] >> 16) | (i + 1 < UNITW ? w[r][i + 1] << 16 : 0) : w[r][i];
++        w[i] = odd ? (w[i] >> 16) | (i + 1 < UNITW ? w[i + 1] << 16 : 0) : w[i];
+     }
+ }
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     [[unroll]] for (uint i = 0; i < 8; ++i) {
+-        const uint v = ((w[r][16 * (g / 4) + 8 * (g % 2) + i] >> (4 * ((g % 4) / 2))) & 0x0F0F0F0Fu) |
+-                       (((w[r][32 + 8 * (g / 4) + i] >> (2 * (g % 4))) & 0x03030303u) << 4);
+-        q[r][2 * i]     = pair(v & 0x00FF00FFu, 4.125hf);
+-        q[r][2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.125hf);
++        const uint v = ((w[16 * (g / 4) + 8 * (g % 2) + i] >> (4 * ((g % 4) / 2))) & 0x0F0F0F0Fu) |
++                       (((w[32 + 8 * (g / 4) + i] >> (2 * (g % 4))) & 0x03030303u) << 4);
++        q[2 * i]     = pair(v & 0x00FF00FFu, 4.125hf);
++        q[2 * i + 1] = pair((v >> 8) & 0x00FF00FFu, 4.125hf);
+     }
+-    const int sc = int(w[r][48 + g / 2]);
+-    d[r] = unpackHalf2x16(w[r][52]).x * vec2(bitfieldExtract(sc, int(16 * (g % 2)), 8), bitfieldExtract(sc, int(16 * (g % 2) + 8), 8));
++    const int sc = int(w[48 + g / 2]);
++    d = unpackHalf2x16(w[52]).x * vec2(bitfieldExtract(sc, int(16 * (g % 2)), 8), bitfieldExtract(sc, int(16 * (g % 2) + 8), 8));
+ }
+ #elif defined(DATA_A_IQ4_XS)
+ #define HAS_TABLE
+ #define PAIR_16
+ const uint UNIT  = 256; // d (f16), 8 scales of 6 bits, qs[128]
+ const uint UNITW = 34;
+-uint w[R][UNITW];
++uint w[UNITW];
+ shared uint pairs[256]; // the values of the two weights of a byte
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
+     [[unroll]] for (uint i = 0; i < 16; ++i) {
+-        q[r][i] = unpackFloat2x16(pairs[bitfieldExtract(w[r][2 + 4 * g + i / 4], int(8 * (i % 4)), 8)]);
++        q[i] = unpackFloat2x16(pairs[bitfieldExtract(w[2 + 4 * g + i / 4], int(8 * (i % 4)), 8)]);
+     }
+-    const uint sc = ((w[r][1] >> (4 * g)) & 0xF) | (((w[r][0] >> (16 + 2 * g)) & 3) << 4);
+-    d[r] = vec2(unpackHalf2x16(w[r][0]).x * float(int(sc) - 32));
++    const uint sc = ((w[1] >> (4 * g)) & 0xF) | (((w[0] >> (16 + 2 * g)) & 3) << 4);
++    d = vec2(unpackHalf2x16(w[0]).x * float(int(sc) - 32));
+ }
+ #elif defined(DATA_A_IQ1_M)
+ #define PAIR_16
+ const uint UNIT  = 256; // qs[32], qh[16] (3 bits of the grid index and the shift of 8 weights), 4 x 4 scales of 3 bits and 4 bits of d
+ const uint UNITW = 14;
+-uint w[R][UNITW];
++uint w[UNITW];
+ 
+-void decode(const uint r, const uint g) {
+-    const uint qh = w[r][8 + g / 2] >> (16 * (g % 2));
++void decode(const uint g) {
++    const uint qh = w[8 + g / 2] >> (16 * (g % 2));
+     [[unroll]] for (uint l = 0; l < 2; ++l) {
+         const uvec2 h = uvec2(qh >> (4 * l), qh >> (4 * l + 8));
+-        const uint lo = iq1s_grid[bitfieldExtract(w[r][g], int(8 * l), 8)      | ((h.x & 7) << 8)];
+-        const uint hi = iq1s_grid[bitfieldExtract(w[r][g], int(8 * l + 16), 8) | ((h.y & 7) << 8)];
++        const uint lo = iq1s_grid[bitfieldExtract(w[g], int(8 * l), 8)      | ((h.x & 7) << 8)];
++        const uint hi = iq1s_grid[bitfieldExtract(w[g], int(8 * l + 16), 8) | ((h.y & 7) << 8)];
+         // the grid has signed values of 2 bits, the xor adds 2 to them
+         const uint v = (lo | (hi << 16)) ^ 0xAAAAAAAAu;
+         const f16vec2 delta = f16vec2(mix(vec2(IQ1M_DELTA / 256.0), vec2(-IQ1M_DELTA / 256.0), notEqual(h & 8, uvec2(0))));
+         [[unroll]] for (uint i = 0; i < 8; ++i) {
+-            q[r][8 * l + i] = pair((v >> (2 * i)) & 0x00030003u, 4.0078125hf) + delta;
++            q[8 * l + i] = pair((v >> (2 * i)) & 0x00030003u, 4.0078125hf) + delta;
+         }
+     }
+-    const uvec2 s = uvec2(w[r][12], w[r][13]);
++    const uvec2 s = uvec2(w[12], w[13]);
+     const uint  e = ((s.x >> 12) & 0xF) | ((s.x >> 24) & 0xF0) | ((s.y >> 4) & 0xF00) | ((s.y >> 16) & 0xF000);
+     const uint sc = s[g / 4] >> (16 * ((g / 2) % 2) + 6 * (g % 2));
+-    d[r] = unpackHalf2x16(e).x * vec2(2 * (sc & 7) + 1, 2 * ((sc >> 3) & 7) + 1);
++    d = unpackHalf2x16(e).x * vec2(2 * (sc & 7) + 1, 2 * ((sc >> 3) & 7) + 1);
+ }
+ #else
+ // the grid types: d (f16), then the fields below. Blocks are not whole words, w holds the words from the byte 2 on
+@@ -201,14 +202,14 @@ const uint BLKB = 66;  // qs, signs and scales[64]
+ const uint UNITW = (BLKB + 5) / 4; // words that a block touches
+ #define UNALIGNED
+ #define PAIR_16
+-uint w[R][UNITW];
+-float wd[R];
++uint w[UNITW];
++float wd;
+ 
+-void align_block(const uint r, const bool odd) {
+-    const vec2 d2 = unpackHalf2x16(w[r][0]);
+-    wd[r] = odd ? d2.y : d2.x;
++void align_block(const bool odd) {
++    const vec2 d2 = unpackHalf2x16(w[0]);
++    wd = odd ? d2.y : d2.x;
+     [[unroll]] for (uint i = 0; i + 1 < UNITW; ++i) {
+-        w[r][i] = odd ? w[r][i + 1] : (w[r][i] >> 16) | (w[r][i + 1] << 16);
++        w[i] = odd ? w[i + 1] : (w[i] >> 16) | (w[i + 1] << 16);
+     }
+ }
+ 
+@@ -240,7 +241,8 @@ uvec2 grid_f16(const uint g) {
+ #ifdef GRID_4
+ shared uvec2 grid[GRID_N];
+ #else
+-shared uvec4 grid[GRID_N];
++// 8 bytes: as f16 pairs, the 16 KB of IQ2_S leave room for only one workgroup per compute unit
++shared uvec2 grid[GRID_N];
+ #endif
+ 
+ void init_grid() {
+@@ -249,27 +251,40 @@ void init_grid() {
+ #ifdef GRID_4
+         grid[k] = grid_f16(GRID_SRC(k));
+ #else
+-        const uvec2 g = GRID_SRC(k);
+-        grid[k] = uvec4(grid_f16(g.x), grid_f16(g.y));
++        grid[k] = GRID_SRC(k);
+ #endif
+     }
+ }
+ 
+ // pairs the weights 8 * l to 8 * l + 7 with the ones 16 further, sg has the signs of all 32
+-void set16(const uint r, const uint l, const uvec4 lo, const uvec4 hi, const uint sg) {
++#ifndef GRID_4
++void set16(const uint l, const uvec2 lo, const uvec2 hi, const uint sg) {
++    [[unroll]] for (uint i = 0; i < 2; ++i) {
++        const uvec2 h = uvec2((lo[i] & 0xFFFFu) | (hi[i] << 16), (lo[i] >> 16) | (hi[i] & 0xFFFF0000u));
++        [[unroll]] for (uint c = 0; c < 4; ++c) {
++            const uint n = 8 * l + 4 * i + c;
++            const uint u = packFloat2x16(pair((h[c / 2] >> (8 * (c % 2))) & 0x00FF00FFu, 4.0hf));
++            q[n] = unpackFloat2x16(u | ((sg << (15 - n)) & 0x80008000u));
++        }
++    }
++}
++#else
++void set16(const uint l, const uvec4 lo, const uvec4 hi, const uint sg) {
+     [[unroll]] for (uint i = 0; i < 4; ++i) {
+         const f16vec2 a = unpackFloat2x16(lo[i]);
+         const f16vec2 b = unpackFloat2x16(hi[i]);
+         [[unroll]] for (uint c = 0; c < 2; ++c) {
+             const uint n = 8 * l + 2 * i + c;
+             const uint u = packFloat2x16(c == 0 ? f16vec2(a.x, b.x) : f16vec2(a.y, b.y));
+-            q[r][n] = unpackFloat2x16(u | ((sg << (15 - n)) & 0x80008000u));
++            q[n] = unpackFloat2x16(u | ((sg << (15 - n)) & 0x80008000u));
+         }
+     }
+ }
+ 
+-uint byte_of(const uint r, const uint i) {
+-    return bitfieldExtract(w[r][i / 4], int(8 * (i % 4)), 8);
++#endif
++
++uint byte_of(const uint i) {
++    return bitfieldExtract(w[i / 4], int(8 * (i % 4)), 8);
+ }
+ 
+ // the signs of 32 weights from 4 x 7 bits, every eighth makes the number of negations even
+@@ -281,65 +296,70 @@ uint sign32(const uint s) {
+     return x | ((p & 0x01010101u) << 7);
+ }
+ 
+-void decode(const uint r, const uint g) {
++void decode(const uint g) {
++#ifdef GRID_4
+     uvec4 e[4];
++#else
++    uvec2 e[4];
++#endif
+     uint  sg;
+ #if defined(DATA_A_IQ3_S)
+-    const uint qh = byte_of(r, 64 + g);
++    const uint qh = byte_of(64 + g);
+     [[unroll]] for (uint l = 0; l < 4; ++l) {
+-        e[l] = uvec4(grid[byte_of(r, 8 * g + 2 * l)     | ((qh << (8 - 2 * l)) & 0x100)],
+-                     grid[byte_of(r, 8 * g + 2 * l + 1) | ((qh << (7 - 2 * l)) & 0x100)]);
++        e[l] = uvec4(grid[byte_of(8 * g + 2 * l)     | ((qh << (8 - 2 * l)) & 0x100)],
++                     grid[byte_of(8 * g + 2 * l + 1) | ((qh << (7 - 2 * l)) & 0x100)]);
+     }
+-    sg = w[r][18 + g];
+-    d[r] = vec2(wd[r] * float(1 + 2 * ((byte_of(r, 104 + g / 2) >> (4 * (g % 2))) & 0xF)));
++    sg = w[18 + g];
++    d = vec2(wd * float(1 + 2 * ((byte_of(104 + g / 2) >> (4 * (g % 2))) & 0xF)));
+ #elif defined(DATA_A_IQ3_XXS)
+-    const uint ss = w[r][16 + g];
++    const uint ss = w[16 + g];
+     [[unroll]] for (uint l = 0; l < 4; ++l) {
+-        e[l] = uvec4(grid[byte_of(r, 8 * g + 2 * l)], grid[byte_of(r, 8 * g + 2 * l + 1)]);
++        e[l] = uvec4(grid[byte_of(8 * g + 2 * l)], grid[byte_of(8 * g + 2 * l + 1)]);
+     }
+     sg = sign32(ss);
+-    d[r] = vec2(wd[r] * 0.5 * (0.5 + float(ss >> 28)));
++    d = vec2(wd * 0.5 * (0.5 + float(ss >> 28)));
+ #elif defined(DATA_A_IQ2_S)
+-    const uint qh = byte_of(r, 64 + g);
++    const uint qh = byte_of(64 + g);
+     [[unroll]] for (uint l = 0; l < 4; ++l) {
+-        e[l] = grid[byte_of(r, 4 * g + l) | ((qh << (8 - 2 * l)) & 0x300)];
++        e[l] = grid[byte_of(4 * g + l) | ((qh << (8 - 2 * l)) & 0x300)];
+     }
+-    sg = w[r][8 + g];
+-    const uint sc = byte_of(r, 72 + g);
+-    d[r] = wd[r] * 0.25 * (0.5 + vec2(sc & 0xF, sc >> 4));
++    sg = w[8 + g];
++    const uint sc = byte_of(72 + g);
++    d = wd * 0.25 * (0.5 + vec2(sc & 0xF, sc >> 4));
+ #elif defined(DATA_A_IQ2_XS)
+-    const uint w0 = w[r][2 * g];
+-    const uint w1 = w[r][2 * g + 1];
++    const uint w0 = w[2 * g];
++    const uint w1 = w[2 * g + 1];
+     e[0] = grid[w0 & 0x1FF];
+     e[1] = grid[bitfieldExtract(w0, 16, 9)];
+     e[2] = grid[w1 & 0x1FF];
+     e[3] = grid[bitfieldExtract(w1, 16, 9)];
+     sg = sign32(bitfieldExtract(w0, 9, 7) | ((w0 >> 25) << 7) | (bitfieldExtract(w1, 9, 7) << 14) | ((w1 >> 25) << 21));
+-    const uint sc = byte_of(r, 64 + g);
+-    d[r] = wd[r] * 0.25 * (0.5 + vec2(sc & 0xF, sc >> 4));
++    const uint sc = byte_of(64 + g);
++    d = wd * 0.25 * (0.5 + vec2(sc & 0xF, sc >> 4));
+ #elif defined(DATA_A_IQ2_XXS)
+-    const uint ss = w[r][2 * g + 1];
++    const uint ss = w[2 * g + 1];
+     [[unroll]] for (uint l = 0; l < 4; ++l) {
+-        e[l] = grid[byte_of(r, 8 * g + l)];
++        e[l] = grid[byte_of(8 * g + l)];
+     }
+     sg = sign32(ss);
+-    d[r] = vec2(wd[r] * 0.25 * (0.5 + float(ss >> 28)));
++    d = vec2(wd * 0.25 * (0.5 + float(ss >> 28)));
+ #endif
+-    set16(r, 0, e[0], e[2], sg);
+-    set16(r, 1, e[1], e[3], sg);
++    set16(0, e[0], e[2], sg);
++    set16(1, e[1], e[3], sg);
+ }
+ #endif
+ 
+ // one element more than the vector has keeps the units in different banks
+ const uint BSTRIDE = UNIT / 4 + 1;
+ shared uvec2 bsh[NUM_COLS * LANES * BSTRIDE];
+-// vec4 that an invocation copies
+-const uint N4 = UNIT / 4 > LANE_ROWS ? UNIT / 4 / LANE_ROWS : 1;
++// vec4 that an invocation copies, at least the ones of a sum
+ #ifdef HAS_MIN
+-// the sums of 16 values, if an invocation copies that many
+-const bool SUM_ON_COPY = N4 >= 4;
++const uint N4 = UNIT / 4 > 4 * LANE_ROWS ? UNIT / 4 / LANE_ROWS : 4;
++// the sums of 16 values
+ const uint SSTRIDE = 5;
+-shared vec4 bsum[SUM_ON_COPY ? NUM_COLS * LANES * SSTRIDE : 1];
++shared vec4 bsum[NUM_COLS * LANES * SSTRIDE];
++#else
++const uint N4 = UNIT / 4 > LANE_ROWS ? UNIT / 4 / LANE_ROWS : 1;
+ #endif
+ 
+ #ifdef MUL_MAT_ID
+@@ -416,7 +436,116 @@ float row_add(const float x) {
+     if (LANES == 8) {
+         return subgroupClusteredAdd(x, 8);
+     }
+-    return subgroupClusteredAdd(x, 16);
++    if (LANES == 16) {
++        return subgroupClusteredAdd(x, 16);
++    }
++    return subgroupClusteredAdd(x, 32);
++}
++
++uint nw[UNITW]; // the next block
++
++// rows past the end are computed, but never written
++void load_block(const uint a_offset, const uint row, const uint unit) {
++    const uint ibi = a_offset / (UNIT / QUANT_K) + min(row, p.stride_d - 1) * LANES + unit;
++#ifdef UNALIGNED
++    const uint base = ibi * BLKB / 4;
++#else
++    const uint base = ibi * UNITW;
++#endif
++    [[unroll]] for (uint i = 0; i < UNITW; ++i) {
++        nw[i] = a32[base + i];
++    }
++}
++
++void next_block() {
++    [[unroll]] for (uint i = 0; i < UNITW; ++i) {
++        w[i] = nw[i];
++    }
++}
++
++// the products of the block in w
++void compute_block(const uint row, const uint unit) {
++    float acc[NUM_COLS];
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        acc[j] = 0.0;
++    }
++
++#ifdef UNALIGNED
++    // every second block of the file starts in the middle of a word
++    align_block((unit & 1) != 0);
++#endif
++
++    [[unroll]] for (uint g = 0; g < UNIT / 32; ++g) {
++        decode(g);
++        // one column after the other, so that only one needs registers
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            if (!col_used[j]) {
++                continue;
++            }
++            VAL2 b[16];
++            [[unroll]] for (uint i = 0; i < 8; ++i) {
++                const uvec2 v = bsh[(j * LANES + unit) * BSTRIDE + g * 8 + i];
++                b[2 * i]     = UNPACK_VAL2(v.x);
++                b[2 * i + 1] = UNPACK_VAL2(v.y);
++            }
++#ifdef HAS_MIN
++            const vec4 s  = bsum[(j * LANES + unit) * SSTRIDE + g / 2];
++            const vec2 bs = g % 2 == 0 ? s.xy : s.zw;
++#endif
++#ifdef PAIR_16
++            f16vec2 t = b[0] * q[0];
++            [[unroll]] for (uint i = 1; i < 16; ++i) {
++                t = fma(b[i], q[i], t);
++            }
++            acc[j] = fma(256.0 * d.x, float(t.x), fma(256.0 * d.y, float(t.y), acc[j]));
++#else
++            [[unroll]] for (uint h = 0; h < 2; ++h) {
++                VAL2 t = b[8 * h] * q[8 * h];
++                [[unroll]] for (uint i = 1; i < 8; ++i) {
++                    t = fma(b[8 * h + i], q[8 * h + i], t);
++                }
++#ifdef HAS_MIN
++                acc[j] = fma(m[h], bs[h], acc[j]);
++#endif
++                acc[j] = fma(256.0 * d[h], float(t.x) + float(t.y), acc[j]);
++            }
++#endif
++        }
++    }
++
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        if (!col_used[j]) {
++            continue;
++        }
++        float v = row_add(acc[j]);
++        if (unit == 0 && row < p.stride_d) {
++            const uint o = d_offset(j) + row;
++            APPLY_WEIGHT_SCALE(v, row);
++#ifdef MUL_MAT_ID
++            const uint scale = col_slot[j] + (p.expert_i1 + j) * p.nei0;
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                v += data_fuse0[expert_id * p.stride_d + row];
++            }
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
++                v *= data_fuse0[scale];
++            }
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
++                v *= data_fuse1[scale];
++            }
++            if (expert_skip) {
++                v = 0.0;
++            }
++#else
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                v += data_fuse0[o];
++            }
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
++                v += data_fuse1[o];
++            }
++#endif
++            data_d[o] = v;
++        }
++    }
+ }
+ 
+ void main() {
+@@ -472,7 +601,7 @@ void main() {
+             bsh[dst + lane * N4 + i] = uvec2(packHalf2x16(v.xz), packHalf2x16(v.yw));
+ #ifdef HAS_MIN
+             sum += v.x + v.y + v.z + v.w;
+-            if (SUM_ON_COPY && i % 4 == 3) {
++            if (i % 4 == 3) {
+                 const uint s = lane * N4 / 4 + i / 4;
+                 bsum[(j * LANES + unit) * SSTRIDE + s / 4][s % 4] = sum;
+                 sum = 0.0;
+@@ -483,118 +612,21 @@ void main() {
+     }
+ 
+     // last before the barrier: stores after these loads would wait for them
+-    float acc[R][NUM_COLS];
+-    [[unroll]] for (uint r = 0; r < R; ++r) {
+-        // rows past the end are computed, but never written
+-        const uint ibi = a_offset / (UNIT / QUANT_K) + min(row0 + r * LANE_ROWS, p.stride_d - 1) * LANES + unit;
+-#ifdef UNALIGNED
+-        const uint base = ibi * BLKB / 4;
+-#else
+-        const uint base = ibi * UNITW;
+-#endif
+-        [[unroll]] for (uint i = 0; i < UNITW; ++i) {
+-            w[r][i] = a32[base + i];
+-        }
+-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+-            acc[r][j] = 0.0;
+-        }
+-    }
++    load_block(a_offset, row0, unit);
+     barrier();
+ 
+-#ifdef UNALIGNED
+-    // every second block starts in the middle of a word
+-    [[unroll]] for (uint r = 0; r < R; ++r) {
+-        align_block(r, (unit & 1) != 0);
+-    }
+-#endif
+-
+-    [[unroll]] for (uint g = 0; g < UNIT / 32; ++g) {
+-        [[unroll]] for (uint r = 0; r < R; ++r) {
+-            decode(r, g);
+-        }
+-        // one column after the other, so that only one needs registers
+-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+-            if (!col_used[j]) {
+-                continue;
+-            }
+-            VAL2 b[16];
+-            [[unroll]] for (uint i = 0; i < 8; ++i) {
+-                const uvec2 v = bsh[(j * LANES + unit) * BSTRIDE + g * 8 + i];
+-                b[2 * i]     = UNPACK_VAL2(v.x);
+-                b[2 * i + 1] = UNPACK_VAL2(v.y);
+-            }
+-#ifdef HAS_MIN
+-            vec2 bs;
+-            if (SUM_ON_COPY) {
+-                const vec4 s = bsum[(j * LANES + unit) * SSTRIDE + g / 2];
+-                bs = g % 2 == 0 ? s.xy : s.zw;
+-            } else {
+-                [[unroll]] for (uint h = 0; h < 2; ++h) {
+-                    f16vec2 s = b[8 * h];
+-                    [[unroll]] for (uint i = 1; i < 8; ++i) {
+-                        s += b[8 * h + i];
+-                    }
+-                    bs[h] = float(s.x) + float(s.y);
+-                }
+-            }
+-#endif
+-            [[unroll]] for (uint r = 0; r < R; ++r) {
+-#ifdef PAIR_16
+-                f16vec2 t = b[0] * q[r][0];
+-                [[unroll]] for (uint i = 1; i < 16; ++i) {
+-                    t = fma(b[i], q[r][i], t);
+-                }
+-                acc[r][j] = fma(256.0 * d[r].x, float(t.x), fma(256.0 * d[r].y, float(t.y), acc[r][j]));
+-#else
+-                [[unroll]] for (uint h = 0; h < 2; ++h) {
+-                    VAL2 t = b[8 * h] * q[r][8 * h];
+-                    [[unroll]] for (uint i = 1; i < 8; ++i) {
+-                        t = fma(b[8 * h + i], q[r][8 * h + i], t);
+-                    }
+-#ifdef HAS_MIN
+-                    acc[r][j] = fma(m[r][h], bs[h], acc[r][j]);
+-#endif
+-                    acc[r][j] = fma(256.0 * d[r][h], float(t.x) + float(t.y), acc[r][j]);
+-                }
+-#endif
+-            }
+-        }
+-    }
+-
+-    [[unroll]] for (uint r = 0; r < R; ++r) {
+-        const uint row = row0 + r * LANE_ROWS;
+-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+-            if (!col_used[j]) {
+-                continue;
+-            }
+-            float v = row_add(acc[r][j]);
+-            if (unit == 0 && row < p.stride_d) {
+-                const uint o = d_offset(j) + row;
+-                APPLY_WEIGHT_SCALE(v, row);
+-#ifdef MUL_MAT_ID
+-                const uint scale = col_slot[j] + (p.expert_i1 + j) * p.nei0;
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+-                    v += data_fuse0[expert_id * p.stride_d + row];
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+-                    v *= data_fuse0[scale];
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+-                    v *= data_fuse1[scale];
+-                }
+-                if (expert_skip) {
+-                    v = 0.0;
+-                }
+-#else
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+-                    v += data_fuse0[o];
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+-                    v += data_fuse1[o];
+-                }
+-#endif
+-                data_d[o] = v;
++    if (REPS == 1) {
++        next_block();
++        compute_block(row0, unit);
++    } else {
++        [[dont_unroll]] for (uint t = 0; t < REPS && row0 - lane + t * LANE_ROWS < p.stride_d; ++t) {
++            // without this the compiler keeps the vectors in registers
++            memoryBarrierShared();
++            next_block();
++            if (t + 1 < REPS) {
++                load_block(a_offset, row0 + (t + 1) * LANE_ROWS, unit);
+             }
++            compute_block(row0 + t * LANE_ROWS, unit);
+         }
+     }
+ }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 2cb5f2c04d1f0f5714d427a7af3c8f4712ca7c7c..f494a01366405b93ec81db73d33449cc321bbd22 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15242,7 +15242,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+         for (int64_t k : {256, 512, 2048, 4096}) {
+             for (int64_t m : {77, 1024}) {
+-                for (int64_t n : {1, 2, 3, 4, 5}) {
++                for (int64_t n : {1, 2, 3, 4, 5, 8}) {
+                     test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                 }
+             }

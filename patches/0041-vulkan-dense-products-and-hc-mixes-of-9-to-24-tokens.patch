@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 06:03:26 -0500
+Subject: [PATCH] vulkan: dense products and hc mixes of 9 to 24 tokens in
+ parts
+
+The coopmat tiles take as long for 9 tokens as for 32, and the kernels for
+few tokens stop at 8 (4 to 7 with rows of 4096). Two or three calls of those
+are faster: dense products up to 16 tokens, small bf16 matrices up to 32 and
+the hc mix up to 24, where the time is equal, but the products of llama.cpp
+round the activations to 8 bits.
+
+Follow-ups on the 860M, 10 pairs: 9 tokens 147 -> 113 ms, 12: 161 -> 129,
+16: 179 -> 160. Mean KLD against batches of 512: 12 tokens 0.0198 -> 0.0120,
+16: 0.0205 -> 0.0126, 21: 0.0235 -> 0.0177.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 105 +++++++++++++++++++++++----
+ tests/test-backend-ops.cpp           |   4 +-
+ 2 files changed, 94 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e3cb0c76808278f99f8a768326ca24afdaf9f3ff..e687f0b14b79e54af3d80b8db34f772e046d924e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1812,6 +1812,10 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
+     return params;
+ }
+ 
++// x5: more tokens than the kernels for few take, in parts, up to this number. The coopmat tiles take as long for 9 tokens as for 32
++static constexpr uint32_t X5_PARTS_MAX    = 16;
++static constexpr uint32_t X5_HC_PARTS_MAX = 24; // above 16 as fast as the products of llama.cpp, but those round the activations to 8 bits
++
+ // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
+ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
+     return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
+@@ -9039,6 +9043,62 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     }
+ }
+ 
++// The product of a few more vectors than x5_mv.comp takes at once, in parts. Returns false if there are no kernels for it
++static bool ggml_vk_x5_mul_mat_parts(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const uint32_t k = (uint32_t) src0->ne[0];
++    const uint32_t m = (uint32_t) src0->ne[1];
++    const uint32_t n = (uint32_t) src1->ne[1];
++
++    // the tiles are slower for the small bf16 matrices
++    const uint32_t n_parts_max = src0->type == GGML_TYPE_BF16 && m <= 512 ? 2 * X5_PARTS_MAX : X5_PARTS_MAX;
++    if (n > n_parts_max || ctx->num_additional_fused_ops > 0 || dst->src[2] != nullptr ||
++        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        ggml_nrows(src0) != m || ggml_nrows(src1) != n || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
++        m > ctx->device->properties.limits.maxComputeWorkGroupCount[0] || ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange ||
++        get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0 ||
++        k * sizeof(float) % ctx->device->properties.limits.minStorageBufferOffsetAlignment != 0 ||
++        m * sizeof(float) % ctx->device->properties.limits.minStorageBufferOffsetAlignment != 0) {
++        return false;
++    }
++
++    vk_pipeline * kernels = nullptr;
++    uint32_t n_max = 0;
++    for (uint32_t i = 0; i < std::size(ctx->device->pipeline_x5_mv[src0->type]); ++i) {
++        if (k == (256u << i)) {
++            kernels = ctx->device->pipeline_x5_mv[src0->type][i];
++            while (n_max < std::size(ctx->device->pipeline_x5_mv[src0->type][i]) && kernels[n_max] != nullptr) {
++                ++n_max;
++            }
++        }
++    }
++    if (n_max == 0 || n <= n_max) {
++        return false;
++    }
++
++    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, src0);
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, src1);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst);
++
++    const uint32_t n_parts = CEIL_DIV(n, n_max);
++    for (uint32_t i = 0; i < n_parts; ++i) {
++        const uint32_t i0 = n * i / n_parts;
++        const uint32_t ni = n * (i + 1) / n_parts - i0;
++
++        const vk_mat_vec_push_constants pc = {
++            k, k, k, m,
++            0, k, m,
++            0, 0,
++            1, 1, 1, 1,
++        };
++        const vk_subbuffer b = { b_buf.buffer, b_buf.offset + i0 * k * sizeof(float), ni * k * sizeof(float) };
++        const vk_subbuffer d = { d_buf.buffer, d_buf.offset + i0 * m * sizeof(float), ni * m * sizeof(float) };
++
++        ggml_pipeline_request_descriptor_sets(ctx, kernels[ni - 1], 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, kernels[ni - 1], { a_buf, b, d, d, d }, pc, { m, 1, 1 });
++    }
++    return true;
++}
++
+ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     const ggml_tensor * src0 = dst->src[0];
+@@ -9413,9 +9473,9 @@ static bool ggml_vk_x5_hc_enabled(const ggml_backend_vk_context * ctx) {
+            ctx->device->pipeline_x5_hc_down && ctx->device->pipeline_x5_hc_gate;
+ }
+ 
+-// the numbers of tokens the x5 hc mix takes: many with coopmat tiles, few with the shaders for generation
++// the numbers of tokens the x5 hc mix takes: many with coopmat tiles, few with the shaders for generation, in parts
+ static bool ggml_vk_x5_hc_tokens_ok(const ggml_backend_vk_context * ctx, int64_t n_tokens) {
+-    return n_tokens > 32 || (n_tokens <= (int64_t) std::size(ctx->device->pipeline_x5_hc_down_few) && ctx->device->pipeline_x5_hc_down_few[0]);
++    return n_tokens > 32 || (n_tokens <= X5_HC_PARTS_MAX && ctx->device->pipeline_x5_hc_down_few[0]);
+ }
+ 
+ // room for ms[4, n_tokens], the stream mean squares of the x5 hc mix. Padded to 256 byte so the f16
+@@ -9428,7 +9488,8 @@ static size_t ggml_vk_x5_hc_ms_size(uint32_t n_tokens) {
+ // x5_hc_gate.comp reads it). The token count is rounded up to a whole gate tile: the last tile
+ // reads the tokens past the end, it only never stores them.
+ static size_t ggml_vk_x5_hc_lo_size(uint32_t n_tokens) {
+-    return (size_t) GGML_PAD(n_tokens, X5_HC_GATE_BN) * X5_HC_LO_STRIDE * sizeof(uint32_t);
++    const size_t few = n_tokens <= X5_HC_PARTS_MAX ? (size_t) n_tokens * 260 * 4 * sizeof(float) : 0; // x5_hc_down_few.comp
++    return std::max(few, (size_t) GGML_PAD(n_tokens, X5_HC_GATE_BN) * X5_HC_LO_STRIDE * sizeof(uint32_t));
+ }
+ 
+ // the mix staging is prealloc_x5_hc: ms at offset 0, the f16 gate input after it
+@@ -9698,6 +9759,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+                src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+                src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
++    } else if (ggml_vk_x5_mul_mat_parts(ctx, subctx, src0, src1, dst)) {
++        // done
+     // With one output row, B^T*A has the same flat output as A^T*B.
+     } else if (ctx->num_additional_fused_ops == 0 &&
+                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
+@@ -15998,14 +16061,8 @@ static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx,
+     // hc_inject rows the graph reads itself, so they go to lo_in as f32.
+     const vk_subbuffer o_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x5_hc, ggml_vk_x5_hc_lo_off(n_tokens));
+ 
+-    if (n_tokens <= std::size(ctx->device->pipeline_x5_hc_down_few)) {
++    if (n_tokens <= X5_HC_PARTS_MAX) {
+         // the staging has the sums of the 4 streams apart, 4 floats per row of W_down
+-        vk_pipeline down = ctx->device->pipeline_x5_hc_down_few[n_tokens - 1];
+-        vk_pipeline gate = ctx->device->pipeline_x5_hc_gate_few[n_tokens - 1];
+-
+-        ggml_pipeline_request_descriptor_sets(ctx, down, 1);
+-        ggml_pipeline_request_descriptor_sets(ctx, gate, 1);
+-
+         const vk_subbuffer wd_buf = ggml_vk_tensor_subbuffer(ctx, w_down, true);
+         const vk_subbuffer wu_buf = ggml_vk_tensor_subbuffer(ctx, w_up, true);
+         const vk_subbuffer d_buf  = ggml_vk_tensor_subbuffer(ctx, mixed, true);
+@@ -16023,9 +16080,31 @@ static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx,
+             eps,
+         };
+ 
+-        ggml_vk_dispatch_pipeline(ctx, subctx, down, { wd_buf, x_buf, g_buf, m_buf, o_buf }, pc, { n_rows, 4, 1 });
+-        ggml_vk_sync_buffers(ctx, subctx);
+-        ggml_vk_dispatch_pipeline(ctx, subctx, gate, { wu_buf, o_buf, x_buf, g_buf, m_buf, d_buf, l_buf }, pc, { n_embd, 1, 1 });
++        const uint32_t n_parts = CEIL_DIV(n_tokens, (uint32_t) std::size(ctx->device->pipeline_x5_hc_down_few));
++        for (const bool is_gate : { false, true }) {
++            for (uint32_t i = 0; i < n_parts; ++i) {
++                const uint32_t t0 = n_tokens * i / n_parts;
++                const uint32_t n  = n_tokens * (i + 1) / n_parts - t0;
++
++                const auto from_t0 = [t0](const vk_subbuffer & buf, size_t token_size) {
++                    return vk_subbuffer { buf.buffer, buf.offset + t0 * token_size, buf.size - t0 * token_size };
++                };
++                const vk_subbuffer xt = from_t0(x_buf, x->nb[2]);
++                const vk_subbuffer mt = from_t0(m_buf, 4 * sizeof(float));
++                const vk_subbuffer ot = from_t0(o_buf, 4 * sizeof(float) * n_rows);
++
++                vk_pipeline pipeline = is_gate ? ctx->device->pipeline_x5_hc_gate_few[n - 1] : ctx->device->pipeline_x5_hc_down_few[n - 1];
++                ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++                if (is_gate) {
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { wu_buf, ot, xt, g_buf, mt, from_t0(d_buf, mixed->nb[1]), from_t0(l_buf, lo_in->nb[1]) }, pc, { n_embd, 1, 1 });
++                } else {
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { wd_buf, xt, g_buf, mt, ot }, pc, { n_rows, 4, 1 });
++                }
++            }
++            if (!is_gate) {
++                ggml_vk_sync_buffers(ctx, subctx);
++            }
++        }
+         return;
+     }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f494a01366405b93ec81db73d33449cc321bbd22..66f1b00e881755053e4713e9c7d6a5b045d6aa2d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13621,7 +13621,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // the hc mix of qwen4exp at its real shape, with a partial last token tile (x5_hc_gate.comp
+     // takes 128 tokens per workgroup, so 129 and 191 check its second tile)
+-    for (int64_t n_tokens : {1, 2, 3, 4, 5, 7, 8, 9, 33, 64, 100, 129, 191, 1024}) {
++    for (int64_t n_tokens : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 24, 33, 64, 100, 129, 191, 1024}) {
+         test_cases.emplace_back(new test_x5_hc_mix(n_tokens));
+     }
+ 
+@@ -15242,7 +15242,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+         for (int64_t k : {256, 512, 2048, 4096}) {
+             for (int64_t m : {77, 1024}) {
+-                for (int64_t n : {1, 2, 3, 4, 5, 8}) {
++                for (int64_t n : {1, 2, 3, 4, 5, 8, 9, 13, 16, 27}) {
+                     test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                 }
+             }

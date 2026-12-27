@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 01:11:58 -0500
+Subject: [PATCH] vulkan: more threads for products with a single row on RDNA3
+
+The gate of the shared expert is a 1 x 2048 product, one workgroup of 64
+threads. With the large workgroup size: 8.9 -> 6.2 us each with 4 tokens
+(-0.10 ms per pass), 7.1 -> 5.9 us with 2 (-0.05 ms).
+
+Only the rounding changes: KLD in batches of 4 against the stable build
+0.0252 +- 0.0020, the stable build itself 0.0243 +- 0.0013.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0918e0b4bf2c258312b7f4e7ae612d55ba6be718..4621deae7ecab21a526c842f9233606cc9bbff5b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7148,6 +7148,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+ 
+     // heuristic to choose workgroup size
+     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
++    if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && m == 1 && k >= 1024) {
++        // a single row is a single workgroup (the shared expert gate), spread it over more threads
++        dmmv_wg = DMMV_WG_SIZE_LARGE;
++    }
+     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+         // Prefer larger workgroups when M is small, to spread the work out more
+         // and keep more SMs busy.

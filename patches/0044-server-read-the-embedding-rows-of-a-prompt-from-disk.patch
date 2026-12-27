@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 08:41:30 -0500
+Subject: [PATCH] server: read the embedding rows of a prompt from disk ahead
+ of time
+
+A prompt token reads 16 random rows of the PLE table, a mapped file of 22 GB. The
+main thread asked for the pages one by one while the GPU was idle: 29 ms per 1024
+tokens when they were in memory, 58 ms when not.
+
+Eight threads now request the rows of this batch and the next one, while the graph
+is built and while the GPU works. The reads are sorted and each thread has its own
+part of the table: an encrypted disk without its own memory reads 410k sorted pages per
+second, 265k in random order. A row is requested only once.
+
+1000 new tokens: text read before -32.6 +- 23.0 ms (-1.4%), new text -72.9 +- 15.8 ms
+(-3.1%); 200 tokens of new text -20.7 +- 4.3 ms (-3.4%); 4096 tokens about -107 ms
+(-1.1%, 12 of 12 pairs). Generation unchanged, same texts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/CMakeLists.txt           |  1 +
+ common/row-reader.h             | 84 +++++++++++++++++++++++++++++++++
+ common/speculative.cpp          | 55 ++-------------------
+ include/llama.h                 |  7 +--
+ src/llama-model.cpp             |  8 ++--
+ src/models/models.h             |  8 ++++
+ src/models/qwen4exp.cpp         | 38 ++++++++++++++-
+ tools/server/server-context.cpp | 28 +++++++++++
+ 8 files changed, 170 insertions(+), 59 deletions(-)
+ create mode 100644 common/row-reader.h
+
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..3bdcec77469b49d316a2fa41d14075405707424c 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -110,6 +110,7 @@ add_library(${TARGET}
+     sampling.cpp
+     sampling.h
+     speculative.cpp
++    row-reader.h
+     speculative.h
+     subproc.cpp
+     subproc.h
+diff --git a/common/row-reader.h b/common/row-reader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3f724c7cc07983143254e281c43fd0dc4bfc457
+--- /dev/null
++++ b/common/row-reader.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include "common.h"
++
++#include <condition_variable>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++// reads the embedding rows of tokens from disk on its own threads while the GPU is busy, see llama_model_prefetch_tokens()
++struct common_row_reader {
++    common_row_reader(const llama_model * model, int n_threads) : model(model) {
++        for (int i = 0; i < n_threads; ++i) {
++            workers.emplace_back([this]() { run(); });
++        }
++    }
++
++    common_row_reader(const common_row_reader &) = delete;
++    common_row_reader & operator=(const common_row_reader &) = delete;
++
++    ~common_row_reader() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stop = true;
++        }
++        cv.notify_all();
++        for (auto & worker : workers) {
++            worker.join();
++        }
++    }
++
++    // the last n_new tokens are new, the ones before them are only context
++    void read(llama_tokens tokens, int32_t n_new) {
++        // each thread reads its own part of the table: the disk is much faster when the reads of a prompt are sorted
++        const int n_parts = n_new < 16 ? 1 : (int) workers.size();
++        const auto shared = std::make_shared<const llama_tokens>(std::move(tokens));
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            for (int i = 0; i < n_parts; ++i) {
++                jobs.push_back({ shared, n_new, i, n_parts, false });
++            }
++        }
++        n_parts == 1 ? cv.notify_one() : cv.notify_all();
++    }
++
++private:
++    struct job {
++        std::shared_ptr<const llama_tokens> tokens;
++        int32_t n_new;
++        int     i_part;
++        int     n_parts;
++        bool    requested; // the reads are on their way, what is left is to wait for them
++    };
++
++    void run() {
++        std::unique_lock<std::mutex> lock(mutex);
++        while (true) {
++            cv.wait(lock, [this]() { return stop || !jobs.empty(); });
++            if (stop) {
++                return;
++            }
++            job cur = std::move(jobs.front());
++            jobs.pop_front();
++            lock.unlock();
++            // request the rows of all jobs before waiting for any of them, the disk is fast only with many reads at once
++            llama_model_prefetch_tokens(model, cur.tokens->data(), (int32_t) cur.tokens->size(), cur.n_new, cur.i_part, cur.n_parts, cur.requested);
++            lock.lock();
++            if (!cur.requested) {
++                cur.requested = true;
++                jobs.push_back(std::move(cur));
++                cv.notify_one();
++            }
++        }
++    }
++
++    const llama_model *      model;
++    std::mutex               mutex;
++    std::condition_variable  cv;
++    std::deque<job>          jobs;
++    bool                     stop = false;
++    std::vector<std::thread> workers;
++};
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 8bee42dbbac198c4461f01292635df76e6e80c17..8cf161ca9b9951c29f6efcb588390e6acbda599c 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -8,6 +8,7 @@
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
++#include "row-reader.h"
+ #include "sampling.h"
+ 
+ #include <algorithm>
+@@ -19,10 +20,6 @@
+ #include <map>
+ #include <random>
+ #include <cinttypes>
+-#include <condition_variable>
+-#include <deque>
+-#include <mutex>
+-#include <thread>
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -1959,52 +1956,6 @@ public:
+     }
+ };
+ 
+-// reads the embedding rows of drafted tokens from disk while the GPU works on the next draft, see llama_model_prefetch_tokens()
+-struct common_row_reader {
+-    explicit common_row_reader(const llama_model * model) : model(model), worker([this]() { run(); }) {}
+-
+-    ~common_row_reader() {
+-        {
+-            std::lock_guard<std::mutex> lock(mutex);
+-            stop = true;
+-        }
+-        cv.notify_one();
+-        worker.join();
+-    }
+-
+-    // the last one is the new token
+-    void read(llama_tokens tokens) {
+-        {
+-            std::lock_guard<std::mutex> lock(mutex);
+-            jobs.push_back(std::move(tokens));
+-        }
+-        cv.notify_one();
+-    }
+-
+-private:
+-    void run() {
+-        std::unique_lock<std::mutex> lock(mutex);
+-        while (true) {
+-            cv.wait(lock, [this]() { return stop || !jobs.empty(); });
+-            if (stop) {
+-                return;
+-            }
+-            const llama_tokens tokens = std::move(jobs.front());
+-            jobs.pop_front();
+-            lock.unlock();
+-            llama_model_prefetch_tokens(model, tokens.data(), (int32_t) tokens.size(), 1);
+-            lock.lock();
+-        }
+-    }
+-
+-    const llama_model *      model;
+-    std::mutex               mutex;
+-    std::condition_variable  cv;
+-    std::deque<llama_tokens> jobs;
+-    bool                     stop = false;
+-    std::thread              worker; // last, it uses the members above
+-};
+-
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2019,7 +1970,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         llama_tokens tokens(dp.prompt->end() - n_ctx, dp.prompt->end());
+         tokens.push_back(dp.id_last);
+         tokens.insert(tokens.end(), dp.result->begin(), dp.result->end());
+-        row_reader->read(std::move(tokens));
++        row_reader->read(std::move(tokens), 1);
+     }
+ 
+     common_batch batch;
+@@ -2228,7 +2179,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         x5_verify_pos0.assign(n_seq, 0);
+         SPC_TRC("- one draft decode per round: %s\n", x5_fuse ? "yes" : "no");
+ 
+-        row_reader = std::make_unique<common_row_reader>(llama_get_model(ctx_tgt));
++        row_reader = std::make_unique<common_row_reader>(llama_get_model(ctx_tgt), 1);
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+diff --git a/include/llama.h b/include/llama.h
+index 52e1594563c168b517a2921da0ad835093d12792..db5d5738752a5d8da1a114217c1b45a8f20e6423 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1236,9 +1236,10 @@ extern "C" {
+     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
+ 
+     // Read the embedding rows of the last n_new tokens of a sequence from disk, if the model keeps them in a mapped file.
+-    // The tokens before them are only the context of n-gram embeddings. Returns when the rows are in memory, so that a decode
+-    // of these tokens does not wait for the disk. Can be called from another thread during a decode.
+-    LLAMA_API void llama_model_prefetch_tokens(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t n_new);
++    // The tokens before them are only the context of n-gram embeddings. With wait it returns when the rows are in memory, so that
++    // a decode of these tokens does not wait for the disk, else when the reads are requested. i_part of n_parts:
++    // only the rows in this part of the n-gram table, for several threads. Can be called from another thread during a decode.
++    LLAMA_API void llama_model_prefetch_tokens(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t n_new, int32_t i_part, int32_t n_parts, bool wait);
+ 
+     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
+     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 24025ff51fbe46f2bd08681ebbb9a455fcea3f81..c64df4c43b5364f8b1cf9a0b9c587ae530f0686f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4472,7 +4472,7 @@ llama_token llama_model_decoder_start_token(const llama_model * model) {
+     return model->hparams.dec_start_token_id;
+ }
+ 
+-void llama_model_prefetch_tokens(const llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t n_new) {
++void llama_model_prefetch_tokens(const llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t n_new, int32_t i_part, int32_t n_parts, bool wait) {
+     n_new = std::min(n_new, n_tokens);
+     for (int32_t i = 0; i < n_tokens; ++i) {
+         if (tokens[i] < 0 || tokens[i] >= (llama_token) model->vocab.n_tokens()) {
+@@ -4483,12 +4483,14 @@ void llama_model_prefetch_tokens(const llama_model * model, const llama_token *
+         return;
+     }
+ 
+-    llama_prefetch_rows(model->tok_embd, tokens + n_tokens - n_new, n_new, true);
++    if (i_part == 0) {
++        llama_prefetch_rows(model->tok_embd, tokens + n_tokens - n_new, n_new, wait);
++    }
+ 
+     const auto * qwen4exp = dynamic_cast<const llama_model_qwen4exp *>(model);
+     if (qwen4exp && model->can_prefetch.count(model->per_layer_tok_embd)) {
+         const auto rows = qwen4exp->ple_rows(tokens, n_tokens, n_new);
+-        llama_prefetch_rows(model->per_layer_tok_embd, rows.data(), rows.size(), true);
++        qwen4exp->ple_prefetch(rows.data(), rows.size(), i_part, n_parts, wait);
+     }
+ }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 680637cc5553e882c6703e69cf33dc92b4548b58..de2563f046eadceaa5bdef66e8b31cd250ae1ffd 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -5,6 +5,7 @@
+ #include "llama-model-loader.h"
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
++#include <atomic>
+ #include <cmath>
+ #include <map>
+ 
+@@ -3150,6 +3151,13 @@ struct llama_model_qwen4exp : public llama_model_base {
+     // the rows of the last n_new tokens in the PLE table, the tokens before them are their context
+     std::vector<int32_t> ple_rows(const llama_token * tokens, int32_t n_tokens, int32_t n_new) const;
+ 
++    // llama_prefetch_rows() for the PLE table, rows that were requested a moment ago are not requested again
++    // only the rows in part i_part of n_parts of the table
++    void ple_prefetch(const int32_t * rows, size_t n_rows, int32_t i_part, int32_t n_parts, bool wait) const;
++
++    // (row + 1) << 32 | time in seconds of the last requests, by the low bits of the row
++    mutable std::vector<std::atomic<uint64_t>> ple_recent = std::vector<std::atomic<uint64_t>>(1 << 18);
++
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
+     protected:
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 5f3fd9b59f204935c7dbb744884aff52460d5159..33a48b182469340a768b25fd396646458acd39f9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1555,6 +1555,42 @@ std::vector<int32_t> llama_model_qwen4exp::ple_rows(const llama_token * tokens,
+     return idx;
+ }
+ 
++void llama_model_qwen4exp::ple_prefetch(const int32_t * rows, size_t n_rows, int32_t i_part, int32_t n_parts, bool wait) const {
++    const int32_t row0 = per_layer_tok_embd->ne[1] * i_part / n_parts;
++    const int32_t row1 = per_layer_tok_embd->ne[1] * (i_part + 1) / n_parts;
++
++    // asking the system for a page costs about as much as reading it from memory, even if it is there already
++    // a row that the system has dropped again meanwhile is read when the graph needs it
++    const uint64_t max_age = 30;
++    const uint64_t now     = ggml_time_us() / 1000000;
++
++    std::vector<int32_t> missing;
++    missing.reserve(n_rows / n_parts + 1);
++    for (size_t i = 0; i < n_rows; ++i) {
++        if (rows[i] < row0 || rows[i] >= row1) {
++            continue;
++        }
++        auto & recent = ple_recent[rows[i] & (ple_recent.size() - 1)];
++        const uint64_t v = recent.load(std::memory_order_relaxed);
++        if (v >> 32 != (uint64_t) rows[i] + 1 || now - (v & 0xffffffff) > max_age) {
++            missing.push_back(rows[i]);
++            recent.store(((uint64_t) rows[i] + 1) << 32 | now, std::memory_order_relaxed);
++        }
++    }
++    llama_prefetch_rows(per_layer_tok_embd, missing.data(), missing.size());
++
++    if (wait) {
++        const size_t row_size = ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]);
++        for (size_t i = 0; i < n_rows; ++i) {
++            if (rows[i] >= row0 && rows[i] < row1) {
++                const auto * data = (const volatile char *) per_layer_tok_embd->data + (size_t) rows[i] * per_layer_tok_embd->nb[1];
++                (void) data[0];
++                (void) data[row_size - 1];
++            }
++        }
++    }
++}
++
+ // PLE n-gram hash embedding: each token gathers ple_n_heads rows of a shared table.
+ //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
+ // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
+@@ -1637,7 +1673,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+ 
+         const bool prefetch = model.can_prefetch.count(ple);
+         if (prefetch) {
+-            llama_prefetch_rows(ple, idx.data(), idx.size());
++            static_cast<const llama_model_qwen4exp &>(model).ple_prefetch(idx.data(), idx.size(), 0, 1, false);
+         }
+     }
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b88c0432e62b53daaf9b73108c9f4fb18a223c7c..b2816d02c5e4becb35228fc61f6cd643c4b085ca 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -19,6 +19,7 @@
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+ #include "log.h"
++#include "row-reader.h"
+ #include "sampling.h"
+ #include "speculative.h"
+ #include "mtmd.h"
+@@ -365,6 +366,9 @@ struct server_slot {
+     // the context checkpoint this many tokens before the end of the prompt is made after the last prompt batch
+     int32_t n_ckpt_back = 0;
+ 
++    // the embedding rows of the prompt up to here were given to the row reader
++    int32_t n_rows_read = 0;
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -488,6 +492,7 @@ struct server_slot {
+         stop           = STOP_TYPE_NONE;
+         stopping_word  = "";
+         n_sent_text    = 0;
++        n_rows_read    = 0;
+ 
+         if (can_speculate()) {
+             spec_draft.clear();
+@@ -1164,6 +1169,8 @@ private:
+ 
+     common_speculative_ptr spec;
+ 
++    std::unique_ptr<common_row_reader> row_reader;
++
+     bool add_bos_token = true;
+ 
+     int32_t n_ctx; // total context for all clients / slots
+@@ -1207,6 +1214,7 @@ private:
+     int64_t t_last_load_progress_ms = 0;
+ 
+     void destroy() {
++        row_reader.reset();
+         spec.reset();
+         spec_init.reset();
+ 
+@@ -1563,6 +1571,8 @@ private:
+             slots.emplace_back();
+         }
+ 
++        row_reader = std::make_unique<common_row_reader>(model_tgt, 8);
++
+         // try speculative decoding
+         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+             try {
+@@ -4509,6 +4519,24 @@ private:
+                         common_speculative_has_state_back(spec.get()) &&
+                         std::count_if(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); }) == 1;
+ 
++                    // read the embedding rows of this batch and the next one from disk while the graph is built and the GPU works
++                    if (row_reader) {
++                        const int32_t n_end = std::min(slot.task->n_tokens(), slot.prompt.n_tokens() + 2*n_batch);
++                        slot.n_rows_read = std::max(slot.n_rows_read, slot.prompt.n_tokens());
++                        while (slot.n_rows_read < n_end) {
++                            // the rows of this batch come first
++                            const int32_t n_new = std::min(n_batch, n_end - slot.n_rows_read);
++                            const int32_t n_old = std::min(4, slot.n_rows_read); // n-gram embeddings look back a few tokens
++                            llama_tokens  tokens;
++                            tokens.reserve(n_old + n_new);
++                            for (int32_t i = slot.n_rows_read - n_old; i < slot.n_rows_read + n_new; ++i) {
++                                tokens.push_back(input_tokens[i]);
++                            }
++                            row_reader->read(std::move(tokens), n_new);
++                            slot.n_rows_read += n_new;
++                        }
++                    }
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process

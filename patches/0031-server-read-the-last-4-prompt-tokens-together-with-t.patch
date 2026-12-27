@@ -1,0 +1,645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sat, 26 Dec 2026 22:55:30 -0500
+Subject: [PATCH] server: read the last 4 prompt tokens together with the rest
+
+The context checkpoint before the last 4 tokens of a prompt needed a pass
+of its own for them. With rs_replay the recurrent state now stays 4 tokens
+behind the end of every batch, so the checkpoint can be taken after the
+whole prompt was read, and going back 4 tokens drops the pending ones.
+
+- ggml_gated_delta_net_ext takes the number of tokens the state leaves out
+- every batch of 2 or more tokens leaves its last 4 (n_rs_seq + 1) pending
+- the drafter hands out its state for an earlier position (n_back)
+
+Batches of up to 8 tokens keep the separate pass, which is faster there.
+The coopmat variants of the delta net do not run when tokens are left out;
+on RDNA3 they only start at 4096 tokens.
+
+Radeon 860M, wall time of a follow-up with k new tokens, old and new
+alternating in one server, 10 rounds:
+  12: -15.4%  16: -11.2%  32: -9.2%  64: -8.8%  150: -8.9%  400: -4.7%
+  1000: -3.8% (-102 ms)
+Going back 4 tokens gives bit-identical logits to reading 4 fewer (prompts
+up to 1024 tokens; longer ones split differently, as before).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/speculative.cpp                        | 27 +++++++---
+ common/speculative.h                          |  4 +-
+ ggml/include/ggml.h                           |  4 +-
+ ggml/src/ggml-cpu/ops.cpp                     | 10 +++-
+ ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp    |  2 +-
+ .../vulkan-shaders/gated_delta_net.comp       | 11 +++-
+ ggml/src/ggml.c                               | 12 ++---
+ include/llama.h                               |  4 ++
+ src/llama-context.cpp                         |  5 ++
+ src/llama-memory-recurrent.cpp                |  9 ++--
+ src/llama-memory-recurrent.h                  |  1 +
+ src/models/delta-net-base.cpp                 | 27 +++++-----
+ tests/test-backend-ops.cpp                    | 51 ++++++++++---------
+ tools/server/server-context.cpp               | 32 ++++++++++--
+ 14 files changed, 137 insertions(+), 62 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 3825ceaf60d6f86382d848e575186cad775225ba..e79fe0119a096fb6c37ae4241aa75ac059e15ef2 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -217,7 +217,8 @@ struct common_speculative_impl {
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+ 
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+-    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
++    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/, int32_t /*n_back*/) const { return false; }
++    virtual bool has_state_back() const { return true; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+ };
+ 
+@@ -947,8 +948,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+     }
+ 
+-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+-        if (!need_boundary_stash()) {
++    bool has_state_back() const override { return !need_boundary_stash(); }
++
++    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data, int32_t n_back) const override {
++        if (!need_boundary_stash() || n_back != 0) {
+             return false;
+         }
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || pending_pos_last[seq_id] < 0) {
+@@ -2728,13 +2731,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+     }
+ 
+-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
++    bool has_state_back() const override { return dev_rows; }
++
++    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data, int32_t n_back) const override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return false;
+         }
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+         data.resize(row_bytes);
++        if (n_back > 0) {
++            // the rows of the last target batch are still on the device
++            const int32_t row = verify_h_rows[seq_id] - 1 - n_back;
++            return dev_rows && row >= 0 &&
++                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + row, 1, (float *) data.data());
++        }
+         std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+         return true;
+     }
+@@ -4000,13 +4011,17 @@ int32_t common_speculative_n_keep_dft(const common_speculative * spec) {
+ }
+ 
+ // TODO: support the case of more than one speculative implementations having a state
+-bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
++bool common_speculative_has_state_back(const common_speculative * spec) {
++    return spec == nullptr || std::all_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) { return impl->has_state_back(); });
++}
++
++bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data, int32_t n_back) {
+     if (spec == nullptr) {
+         return false;
+     }
+ 
+     for (auto & impl : spec->impls) {
+-        if (impl->get_state(seq_id, data)) {
++        if (impl->get_state(seq_id, data, n_back)) {
+             return true;
+         }
+     }
+diff --git a/common/speculative.h b/common/speculative.h
+index 0254b7681dc1957ac1cc5795566fb8e22a974940..572c70ee8b2b2ecb184adcbe90216ee07479f728 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -100,7 +100,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ int32_t common_speculative_n_keep_dft(const common_speculative * spec);
+ 
+ // (optional) get/set internal state
+-bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
++// n_back: the state before the last n_back tokens of the last batch, see common_speculative_has_state_back()
++bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data, int32_t n_back = 0);
++bool common_speculative_has_state_back(const common_speculative * spec);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
+ // print statistics about the speculative decoding
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f1a3b11b1f4308673759b60b57185b8d0c669993..4bced93781c346acef36f343fe7f413ffb77beb0 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2481,7 +2481,7 @@ extern "C" {
+     //   pend_v  : [S_v, H_v, n_pend, n_seqs]
+     //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
+     //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
+-    // the state output is the state after the replay if keep is true, else the final state.
++    // the state output leaves out the last n_keep new tokens: the final state if 0, the state after the replay if n_tokens.
+     // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op when it is set
+     GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
+             struct ggml_context * ctx,
+@@ -2495,7 +2495,7 @@ extern "C" {
+             struct ggml_tensor  * pend_v,
+             struct ggml_tensor  * pend_gb,
+             struct ggml_tensor  * n_rep,
+-            bool                  keep);
++            int64_t               n_keep);
+ 
+     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
+     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 1f97811366d62acdff46951694a29df7c60ae64e..b4f20a779fa56bff66895d537dcb65dc41d53c64 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11346,7 +11346,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const ggml_tensor * src_pgb   = dst->src[8];
+     const ggml_tensor * src_n_rep = dst->src[9];
+     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
+-    const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
++    // the state output leaves out the last n_keep tokens
++    const int64_t n_keep = src_pk ? ggml_get_op_params_i32(dst, 2) : 0;
++    const bool    keep   = n_keep != 0;
+ 
+     const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+     const int ith = params->ith;
+@@ -11432,7 +11434,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             }
+ 
+             // the committed state, the new tokens go on in the scratch
+-            if (keep) {
++            if (n_keep == n_tokens) {
+                 memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+             }
+         }
+@@ -11485,6 +11487,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+             attn_data += S_v * H; // advance to next token
+ 
++            if (keep && n_tokens - 1 - t == n_keep) {
++                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
++            }
++
+             if (K > 1) {
+                 const int64_t target_slot = n_tokens - 1 - t;
+                 if (target_slot >= 0 && target_slot < K) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+index ae80d0d89623c968b913775127a80055fbc9e819..17149777349151ff6f2c884bb6eaabb9768c65c1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -1378,7 +1378,7 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+             GGML_ASSERT(ggml_get_op_params_i32(tensor, 0) == 1); // K > 1 comes from the deprecated ggml_gated_delta_net
+             tensor_clone = ggml_gated_delta_net_ext(ggml_ctx, src_clone[0], src_clone[1],
+             src_clone[2], src_clone[3], src_clone[4], src_clone[5], src_clone[6], src_clone[7], src_clone[8], src_clone[9],
+-            ggml_get_op_params_i32(tensor, 2) != 0);
++            ggml_get_op_params_i32(tensor, 2));
+         } else if (tensor->op == GGML_OP_OPT_STEP_ADAMW) {
+             src_clone[0]->flags = tensor->src[0]->flags;
+             tensor_clone = ggml_opt_step_adamw(ggml_ctx, src_clone[0], src_clone[1],
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index b2506d59f3b66c5199f2d956354a13e72bbeeef9..15d43186c5c47362a4bc4c3fa58dee7b43084876 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -178,7 +178,7 @@ void main() {
+             }
+         }
+ 
+-        if (keep != 0) {
++        if (keep == n_tokens) {
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                 data_sout[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+             }
+@@ -242,6 +242,13 @@ void main() {
+ 
+         attn_off += S_V * H;
+ 
++        // the state output leaves out the last keep tokens
++        if (REPLAY != 0 && keep != 0 && t + 1u + keep == n_tokens) {
++            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                data_sout[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            }
++        }
++
+         if (K > 1u) {
+             const int target_slot = int(n_tokens) - 1 - int(t);
+             if (target_slot >= 0 && target_slot < int(K)) {
+@@ -253,7 +260,7 @@ void main() {
+         }
+     }
+ 
+-    // replay with keep: the state output is the state after the replay
++    // with keep the state output is already written
+     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+             data_sout[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 466f8cc387648429fafba674223c6c92f9f02e5e..b41f746bc20e4aa2c241e0656d34d0539ef807b8 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6545,7 +6545,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+         struct ggml_tensor  * pend_gb,
+         struct ggml_tensor  * n_rep,
+         int64_t               K,
+-        bool                  keep) {
++        int64_t               n_keep) {
+     GGML_ASSERT(ggml_is_contiguous_rows(q));
+     GGML_ASSERT(ggml_is_contiguous_rows(k));
+     GGML_ASSERT(ggml_is_contiguous_rows(v));
+@@ -6591,7 +6591,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+ 
+     const bool replay = pend_k != NULL;
+     GGML_ASSERT((pend_v != NULL) == replay && (pend_gb != NULL) == replay && (n_rep != NULL) == replay);
+-    GGML_ASSERT(replay || !keep);
++    GGML_ASSERT(n_keep >= 0 && n_keep <= n_tokens && (replay || n_keep == 0));
+     if (replay) {
+         const int64_t n_pend = pend_k->ne[2];
+ 
+@@ -6605,7 +6605,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+         GGML_ASSERT(ggml_is_contiguous(n_rep) && ggml_nelements(n_rep) == n_seqs);
+ 
+         ggml_set_op_params_i32(result, 1, (int32_t) n_pend);
+-        ggml_set_op_params_i32(result, 2, keep ? 1 : 0);
++        ggml_set_op_params_i32(result, 2, (int32_t) n_keep);
+ 
+         result->src[6] = pend_k;
+         result->src[7] = pend_v;
+@@ -6628,8 +6628,8 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
+         struct ggml_tensor  * pend_v,
+         struct ggml_tensor  * pend_gb,
+         struct ggml_tensor  * n_rep,
+-        bool                  keep) {
+-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
++        int64_t               n_keep) {
++    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, n_keep);
+ }
+ 
+ struct ggml_tensor * ggml_gated_delta_net(
+@@ -6641,7 +6641,7 @@ struct ggml_tensor * ggml_gated_delta_net(
+         struct ggml_tensor  * beta,
+         struct ggml_tensor  * state,
+         int64_t               K) {
+-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
++    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, 0);
+ }
+ 
+ // ggml_lightning_indexer
+diff --git a/include/llama.h b/include/llama.h
+index e30a6f0d29aaa8355cc3079a9d48307d6eda2ee4..c0f7671d061ce92f3091aa4eb6aa6d590f27536b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -589,6 +589,10 @@ extern "C" {
+     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+ 
++    // How many of its last tokens a sequence can drop from the recurrent state (llama_memory_seq_rm) after a ubatch of any
++    // length that is not shorter, also after its state was saved and restored. 0: only the ubatches allowed by n_rs_seq
++    LLAMA_API uint32_t llama_n_rs_drop  (const struct llama_context * ctx);
++
+     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
+     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1a2791498418e5bb21d97a0e60c85c5c1cad35fd..dcb43d9bddc4e540bfefd762a7278e9968a56d5c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4757,6 +4757,11 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
+     return ctx->get_cparams().n_rs_seq;
+ }
+ 
++uint32_t llama_n_rs_drop(const llama_context * ctx) {
++    const auto & cparams = ctx->get_cparams();
++    return cparams.rs_replay ? cparams.n_rs_seq + 1 : 0;
++}
++
+ const llama_model * llama_get_model(const llama_context * ctx) {
+     return &ctx->get_model();
+ }
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af05571cc1a2b646612e9eea3019e385dc74816..9b068a9f2ccbca911ce7fcbd4b833f55f6765485 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -724,9 +724,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+         cell.pos = last_pos;
+         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+         if (rs_replay) {
+-            // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
++            // replay what the last ubatch left pending, then keep the last tokens of this one pending
+             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
+-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
++            cell.rs_pend = n_seq_tokens >= 2 ? std::min(n_seq_tokens, n_rs_seq + 1) : 0;
++            // the committed state is the one before the pending tokens, so all of them can be dropped
++            cell.rs_max  = cell.rs_pend;
+         }
+         cell.seq_id.clear();
+         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+@@ -1145,7 +1147,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
+ 
+         for (uint32_t i = 0; i < cell_count; ++i) {
+             cells[head + i].rs_pend = rs_pend[i];
+-            cells[head + i].rs_max  = 0;
++            cells[head + i].rs_max  = rs_replay ? rs_pend[i] : 0;
+         }
+     } else {
+         // whole KV cache restore
+@@ -1189,6 +1191,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
+ 
+             if (rs_replay) {
+                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
++                cell.rs_max = cell.rs_pend;
+             }
+         }
+ 
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b8ea1590cdbe3e642a39fdd56c8e085b29..21bb88e2a7b94925627948a9e10de3578f83b9b8 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -98,6 +98,7 @@ public:
+ 
+         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
+         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
++        // rs_replay: the pending tokens
+         uint32_t rs_max = 0;
+ 
+         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4ea6fb757d90f1e78882fd4a2d170dab35d84a8a..1c1f2faf4cbba9856378ca0cd7a66fbc6a1924eb 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -33,7 +33,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
+     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
+ 
+     // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
+-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
++    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, 0);
+     ggml_tensor * output = ggml_view_4d(ctx0, result,
+             S_v, H_v, n_tokens, n_seqs,
+             ggml_row_size(result->type, S_v),
+@@ -125,13 +125,13 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+ }
+ 
+ // [TAG_RECURRENT_REPLAY]
+-// rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
+-// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
+-// the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
++// rs_replay keeps one committed state per seq plus the inputs of the last n_rs_seq + 1 tokens of the last ubatch (of all of
++// them if it is shorter, of none for a single token). The next ubatch first replays the pending tokens that seq_rm kept,
++// and commits the state before its own pending tokens. Must match the rule in llama_memory_recurrent::find_slot.
+ // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
+ // stays valid and the scheduler never re-plans.
+-static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
+-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
++static int64_t rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
++    return n_seq_tokens >= 2 ? std::min(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1) : 0;
+ }
+ 
+ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+@@ -183,8 +183,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+     cb(conv_input, "conv_input", il);
+ 
+-    // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
+-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
++    // the committed window, then the tokens that stay pending
++    const int64_t n_dst = n_conv + rs_replay_keep(cparams, n_seq_tokens);
+ 
+     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
+             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
+@@ -243,16 +243,17 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_tensor * pv  = gather(spv,  cv);
+     ggml_tensor * pgb = gather(spgb, cgb);
+ 
+-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
++    const int64_t n_keep = rs_replay_keep(cparams, n_seq_tokens);
+ 
+     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+ 
+-    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
++    // store the inputs of the last tokens as pending; not used for a single token, but every ubatch builds the same nodes
+     const auto store_inputs = [&]() {
+         const int64_t n_st = std::min(n_seq_tokens, n_pend);
+ 
+         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+-            ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
++            ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3],
++                    (n_seq_tokens - n_st)*x->nb[2]);
+             ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+                     kv_head*c->nb[3] + t0*c->nb[2]);
+             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
+@@ -265,7 +266,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     };
+ 
+     // the gdn op replays the kept pending tokens, then runs the new tokens
+-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
++    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, n_keep);
+ 
+     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+             ggml_row_size(result->type, S_v),
+@@ -273,7 +274,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+             ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+     cb(output, "attn_output", il);
+ 
+-    // keep: the state after the replay, else the final state
++    // the state before the pending tokens
+     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+             ggml_row_size(result->type, hparams.n_embd_s()),
+             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0ccb202476116638cd9b1a3f9fb4a6c8d8013003..38b8d140f04f4900a0667c5702ca17a4e4d4b90b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6593,7 +6593,7 @@ struct test_gated_delta_net : public test_case {
+             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
+             k = ggml_cpy(ctx, k, k_permuted);
+         }
+-        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
++        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, 0);
+         return out;
+     }
+ 
+@@ -6630,10 +6630,10 @@ struct test_gated_delta_net_replay : public test_case {
+     const int     v_repeat;
+     const bool    kda;
+     const int64_t n_pend;
+-    const bool    keep;
++    const int64_t n_keep;
+ 
+     std::string vars() override {
+-        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
++        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, n_keep);
+     }
+ 
+     double max_nmse_err(ggml_backend_t backend) override {
+@@ -6644,9 +6644,9 @@ struct test_gated_delta_net_replay : public test_case {
+     }
+ 
+     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
+-            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true)
++            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, int64_t n_keep = 4)
+         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+-          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep) {}
++          v_repeat(v_repeat), kda(kda), n_pend(n_pend), n_keep(n_keep) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         const int64_t S   = head_size;
+@@ -6678,7 +6678,7 @@ struct test_gated_delta_net_replay : public test_case {
+ 
+         ggml_tensor * pk_tok = ggml_view_4d(ctx, pk, S, H_k, n_pend, n_seqs, pk->nb[1], pk->nb[2], pk->nb[3], 0);
+ 
+-        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
++        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, n_keep);
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+@@ -6929,8 +6929,8 @@ struct test_gdn_prologue : public test_case {
+         }
+ 
+         ggml_tensor * out = replay
+-            ? ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, pk, pv, pgb, n_rep, keep)
+-            : ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, nullptr, nullptr, nullptr, nullptr, false);
++            ? ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, pk, pv, pgb, n_rep, keep ? T : 0)
++            : ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, nullptr, nullptr, nullptr, nullptr, 0);
+ 
+         const auto add_store = [&](ggml_tensor * src, ggml_tensor * dst) {
+             ggml_tensor * st = ggml_cpy(ctx, src, dst);
+@@ -7080,7 +7080,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+         q = ggml_l2_norm(ctx, q, 1e-6f);
+         k = ggml_l2_norm(ctx, k, 1e-6f);
+ 
+-        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
++        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, 0);
+         ggml_set_name(gdn_out, "gdn_out");
+ 
+         // attn scores view (first part of the gdn output)
+@@ -17341,20 +17341,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+     for (bool keep : { true, false }) {
+-        test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
+-        test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));
+-        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 4, 1, 3, false, 4, keep));
+-        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 8, 2, 3, false, 8, keep));
+-        test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep));
+-        test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
++        test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep ? 4 : 0));
++        test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep ? 2 : 0));
++        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 4, 1, 3, false, 4, keep ? 4 : 0));
++        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 8, 2, 3, false, 8, keep ? 8 : 0));
++        test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep ? 1 : 0));
++        test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep ? 3 : 0));
++    }
++    // the state before the last tokens of a longer batch
++    for (int64_t n_tokens : { 5, 16, 63, 64, 512 }) {
++        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, n_tokens, 1, 3, false, 4, 4));
++        test_cases.emplace_back(new test_gated_delta_net_replay(4,  64,  n_tokens, 2, 1, true,  4, 4));
+     }
+     // Prefill sized to exercise chunked kernels that support replay.
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, 0));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, 0));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, 0));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, 0));
+     // RDNA3 needs at least 4096 tokens for the chunked kernel.
+-    test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, 0));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
+@@ -18384,9 +18389,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 1536, 1));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 2048, 1));
+     // GDN replay of pending tokens (27B shape): decode, MTP verify (keep), prefill
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, false));
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
+-    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, 0));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, 4));
++    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, 0));
+ 
+     // lightning_indexer
+     for (int kv : { 256, 4096, 65536 }) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6c80673ac95b8d5ca8e2e5d08e77d7b3c990e47f..383adfdd0d1e680905523cb6dd1a14d9c56f9ff9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -362,6 +362,9 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    // the context checkpoint this many tokens before the end of the prompt is made after the last prompt batch
++    int32_t n_ckpt_back = 0;
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -2744,7 +2747,8 @@ private:
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
++    // is_decoded: these tokens are decoded already, a restore drops them from the recurrent state (see llama_n_rs_drop)
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool is_decoded = false) {
+         const int id_task = slot.task->id;
+ 
+         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+@@ -2811,7 +2815,7 @@ private:
+         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         // stash the draft's speculative state with the checkpoint
+-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
++        common_speculative_get_state(spec.get(), slot.id, cur.data_spec, is_decoded ? n_tokens_cur : 0);
+ 
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
+@@ -4484,6 +4488,14 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // the last tokens of the prompt do not need a batch of their own if the recurrent state can drop them
++                    // the other slots could split the batch into ubatches that are too short for that
++                    const int32_t n_ckpt_back = 4;
++                    slot.n_ckpt_back = 0;
++                    const bool can_ckpt_back = do_checkpoint && n_tokens_prev == 0 && llama_n_rs_drop(ctx_tgt) >= (uint32_t) n_ckpt_back &&
++                        common_speculative_has_state_back(spec.get()) &&
++                        std::count_if(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); }) == 1;
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -4537,12 +4549,19 @@ private:
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                            // with can_ckpt_back the last batch is one ubatch with the last tokens in it
++                            const int checkpoint_offsets[] = {can_ckpt_back ? n_ubatch : n_ckpt_back + n_ubatch, n_ckpt_back};
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
++                                    // up to 8 tokens are faster in two batches, the kernels for few tokens take 4
++                                    const int n_all = batch.size() + n_ckpt_back;
++                                    if (can_ckpt_back && n_last == n_ckpt_back && n_all > 8 && n_all <= n_ubatch) {
++                                        slot.n_ckpt_back = n_ckpt_back;
++                                        break;
++                                    }
+                                     should_break = true;
+                                     break;
+                                 }
+@@ -4863,6 +4882,13 @@ private:
+             }
+ 
+             if (slot.state == SLOT_STATE_DONE_PROMPT) {
++                // the batch has the same tokens unless it was split because the memory was full
++                if (slot.n_ckpt_back > 0 && n_batch_tokens > slot.n_ckpt_back && n_batch_tokens == batch.size()) {
++                    const llama_pos pos = slot.prompt.tokens.pos_next(slot.prompt.n_tokens() - slot.n_ckpt_back) - 1;
++                    create_checkpoint(slot, slot.n_ckpt_back, pos, pos, true);
++                }
++                slot.n_ckpt_back = 0;
++
+                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
+                     // prompt evaluated for embedding
+                     send_embedding(slot, batch.view);

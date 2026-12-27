@@ -1,0 +1,508 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 00:22:24 -0500
+Subject: [PATCH] vulkan: kernels for the hc mix and dense products of 1-8
+ tokens
+
+The hyper-connection mix of a generation pass used the generic products. Two
+new shaders (x5_hc_down_few, x5_hc_gate_few) do it with the vectors in shared
+memory, for 1-8 tokens. x5_mv takes up to 8 vectors for dense matrices (6 or 7
+with K = 4096, limited by the 64 KB of shared memory). With both, 5-8 prompt
+tokens are faster in one pass, so the server no longer splits them.
+
+Per mix: 1 token 75 -> 60 us, 4 tokens 87 -> 66, 8 tokens 202 -> 89.
+Generation pass, median of 200 rounds: 1 token -1.28 ms, 2 -1.48, 3 -0.73,
+4 -0.63 (0.7-2.2%).
+Follow-ups: 5 tokens -13.8%, 6 -8.5%, 7 -5.8%, 8 -7.7%.
+
+KLD in batches of 4: 0.0309 (before 0.0308), of 8: 0.0320 (before 0.0310),
+both +-0.0018. Stress test ok, test-backend-ops 27248/27248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  | 16 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  4 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 76 +++++++++++++++----
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  2 +
+ .../vulkan-shaders/x5_hc_down_few.comp        | 51 +++++++++++++
+ .../ggml-vulkan/vulkan-shaders/x5_hc_few.glsl | 69 +++++++++++++++++
+ .../vulkan-shaders/x5_hc_gate_few.comp        | 73 ++++++++++++++++++
+ .../src/ggml-vulkan/vulkan-shaders/x5_mv.comp |  4 +-
+ tests/test-backend-ops.cpp                    |  6 +-
+ tools/server/server-context.cpp               |  3 +-
+ 10 files changed, 283 insertions(+), 21 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down_few.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_few.glsl
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate_few.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 320e27d7a2317b1e08ded0b6d893c382c3fb1a91..86665b060d8bb5b574519f40cee882838ccedaa9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -357,6 +357,22 @@ struct vk_x5_hc_down_push_constants {
+     float eps;
+ };
+ 
++// both projections for few tokens (x5_hc_few.glsl)
++struct vk_x5_hc_few_push_constants {
++    uint32_t n_embd;
++    uint32_t n_rows;
++    uint32_t n_silu;   // rows of lo going to the gate
++
++    uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbg1;
++    uint32_t nbl1;
++    uint32_t nbd1;
++
++    float scale_lo;
++    float scale;
++    float eps;
++};
++
+ // the hc_up gate reading that staging, its sigmoid and the mean over the streams (x5_hc_gate.comp)
+ struct vk_x5_hc_gate_push_constants {
+     uint32_t n_embd;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 66460e4d3f1960753814296614d33b0624072c45..5309f080f99f4ed2c176a5ccfa519e859ce4e015 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1093,7 +1093,7 @@ struct vk_device_struct {
+     // multiplies gate and up and folds the swiglu, reading the activations staged in f16
+     vk_pipeline pipeline_x5_moe[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_x5_moe_glu[GGML_TYPE_COUNT];
+-    vk_pipeline pipeline_x5_mv[GGML_TYPE_COUNT][5][4]; // [K = 256 << i][1 to 4 vectors]
++    vk_pipeline pipeline_x5_mv[GGML_TYPE_COUNT][5][mul_mat_vec_max_cols]; // [K = 256 << i][1 to 8 vectors]
+     vk_pipeline pipeline_x5_indexer;
+     vk_pipeline pipeline_x5_indexer_few[2][4]; // [q8_0, f16 keys][1 to 4 tokens]
+     vk_pipeline pipeline_x5_hc_norm;
+@@ -1101,6 +1101,8 @@ struct vk_device_struct {
+     // the gate input leaves x5_hc_down already silu'd and in f16
+     vk_pipeline pipeline_x5_hc_down;
+     vk_pipeline pipeline_x5_hc_gate;
++    vk_pipeline pipeline_x5_hc_down_few[8]; // [1 to 8 tokens]
++    vk_pipeline pipeline_x5_hc_gate_few[8];
+     // gated delta net causal depthwise conv + silu + conv history, one subgroup per workgroup
+     // (x5_conv.comp); it reads the projection output, so the graph's concatenation is skipped
+     vk_pipeline pipeline_x5_conv;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e207634c99ee5a4f6da39f2260b4b5f74afa00a4..0918e0b4bf2c258312b7f4e7ae612d55ba6be718 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2290,6 +2290,10 @@ static constexpr uint32_t X5_HC_DOWN_BN   = 64;   // tokens per down workgroup
+ static constexpr uint32_t X5_HC_GATE_POS  = 16;   // positions of W_up per gate workgroup, per stream
+ static constexpr uint32_t X5_HC_GATE_BN   = 128;  // tokens per gate workgroup
+ 
++// the same for few tokens (x5_hc_down_few.comp, x5_hc_gate_few.comp)
++static constexpr uint32_t X5_HC_FEW_ROWS  = 8;    // rows of W_down per workgroup
++static constexpr uint32_t X5_HC_FEW_POS   = 32;   // positions of W_up per workgroup, of all streams
++
+ // tile of the gated delta net convolution (x5_conv.comp): one subgroup per workgroup, one channel per
+ // lane and X5_CONV_T tokens. They must match the local_size and the tiling of the shader; the channel
+ // count is the one x5-conv-chain.h matches the graph against.
+@@ -3834,18 +3838,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             const std::string name = "x5_mv_" #TSTR "_k" + std::to_string(256u << K_LOG) + "_n" + std::to_string(n); \
+             ggml_vk_create_pipeline2(device, device->pipeline_x5_mv[TYPE][K_LOG][n - 1], name, x5_mv_ ## TSTR ## _len, x5_mv_ ## TSTR ## _data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {WG, rows, n, lanes}, 1, true, true, 64); \
+         }
+-        X5_MV_CREATE(GGML_TYPE_BF16,   bf16,   3, 128, 128, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   0,  64, 128, 2, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   1,  64, 256, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q2_K,   q2_k,   3, 256, 128, 2, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   3, 256, 128, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   4, 256, 256, 1, 1, 4)
++        X5_MV_CREATE(GGML_TYPE_BF16,   bf16,   3, 128, 128, 1, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   0,  64, 128, 2, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q8_0,   q8_0,   1,  64, 256, 1, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q2_K,   q2_k,   3, 256, 128, 2, 1, 8)
++        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   3, 256, 128, 1, 1, 8)
+         X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 1, 1, 2)
+-        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 2, 3, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   4, 256, 256, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_Q6_K,   q6_k,   4, 256, 256, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 256, 1, 1, 4)
+-        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 4, 256, 256, 1, 1, 4)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   3, 256, 128, 2, 3, 8)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 3, 256, 256, 1, 1, 8)
++        // more vectors of 4096 do not fit into the shared memory
++        X5_MV_CREATE(GGML_TYPE_Q4_K,   q4_k,   4, 256, 256, 1, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q5_K,   q5_k,   4, 256, 256, 1, 1, 6)
++        X5_MV_CREATE(GGML_TYPE_Q6_K,   q6_k,   4, 256, 256, 1, 1, 7)
++        X5_MV_CREATE(GGML_TYPE_IQ4_XS, iq4_xs, 4, 256, 256, 1, 1, 7)
+ #undef X5_MV_CREATE
+     }
+ 
+@@ -4743,6 +4748,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #undef X5_MOE_CREATE
+     }
+ 
++    // hc mix of qwen4exp for few tokens, see x5_hc_few.glsl
++    if (is_rdna3_or_4 && device->subgroup_size == 64 && use_subgroups && device->fp16 && device->subgroup_clustered) {
++        for (uint32_t i = 0; i < std::size(device->pipeline_x5_hc_down_few); ++i) {
++            const std::string n = std::to_string(i + 1);
++            ggml_vk_create_pipeline2(device, device->pipeline_x5_hc_down_few[i], "x5_hc_down_few_n" + n, x5_hc_down_few_len, x5_hc_down_few_data, "main", 5, sizeof(vk_x5_hc_few_push_constants), { X5_HC_FEW_ROWS, 1, 1 }, { i + 1 }, 1, true, true, 64);
++            ggml_vk_create_pipeline2(device, device->pipeline_x5_hc_gate_few[i], "x5_hc_gate_few_n" + n, x5_hc_gate_few_len, x5_hc_gate_few_data, "main", 7, sizeof(vk_x5_hc_few_push_constants), { X5_HC_FEW_POS, 1, 1 }, { i + 1 }, 1, true, true, 64);
++        }
++    }
++
+     // hc mix of qwen4exp, see x5_hc_down.comp and x5_hc_gate.comp
+     if (x5_coopmat) {
+         ggml_vk_create_pipeline(device, device->pipeline_x5_hc_norm, "x5_hc_norm", x5_hc_norm_len, x5_hc_norm_data, "main", 2, sizeof(vk_x5_hc_norm_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+@@ -9385,6 +9399,11 @@ static bool ggml_vk_x5_hc_enabled(const ggml_backend_vk_context * ctx) {
+            ctx->device->pipeline_x5_hc_down && ctx->device->pipeline_x5_hc_gate;
+ }
+ 
++// the numbers of tokens the x5 hc mix takes: many with coopmat tiles, few with the shaders for generation
++static bool ggml_vk_x5_hc_tokens_ok(const ggml_backend_vk_context * ctx, int64_t n_tokens) {
++    return n_tokens > 32 || (n_tokens <= (int64_t) std::size(ctx->device->pipeline_x5_hc_down_few) && ctx->device->pipeline_x5_hc_down_few[0]);
++}
++
+ // room for ms[4, n_tokens], the stream mean squares of the x5 hc mix. Padded to 256 byte so the f16
+ // staging that follows is a legal storage buffer offset on every driver.
+ static size_t ggml_vk_x5_hc_ms_size(uint32_t n_tokens) {
+@@ -9471,7 +9490,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+     };
+ 
+     if (comb == nullptr && ggml_vk_x5_hc_enabled(ctx) &&
+-        dst->ne[0] == 2048 && dst->ne[1] == 4 && dst->ne[3] == 1 && dst->ne[2] > 32 &&
++        dst->ne[0] == 2048 && dst->ne[1] == 4 && dst->ne[3] == 1 && ggml_vk_x5_hc_tokens_ok(ctx, dst->ne[2]) &&
+         f32_ok(dst) && f32_ok(x) && f32_ok(residual) &&
+         x->ne[0] == 2048 && x->ne[1] == dst->ne[2] && ggml_are_same_shape(residual, dst) &&
+         get_misalign_bytes(ctx, p_src) == 0) {
+@@ -15965,6 +15984,37 @@ static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx,
+     // hc_inject rows the graph reads itself, so they go to lo_in as f32.
+     const vk_subbuffer o_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x5_hc, ggml_vk_x5_hc_lo_off(n_tokens));
+ 
++    if (n_tokens <= std::size(ctx->device->pipeline_x5_hc_down_few)) {
++        // the staging has the sums of the 4 streams apart, 4 floats per row of W_down
++        vk_pipeline down = ctx->device->pipeline_x5_hc_down_few[n_tokens - 1];
++        vk_pipeline gate = ctx->device->pipeline_x5_hc_gate_few[n_tokens - 1];
++
++        ggml_pipeline_request_descriptor_sets(ctx, down, 1);
++        ggml_pipeline_request_descriptor_sets(ctx, gate, 1);
++
++        const vk_subbuffer wd_buf = ggml_vk_tensor_subbuffer(ctx, w_down, true);
++        const vk_subbuffer wu_buf = ggml_vk_tensor_subbuffer(ctx, w_up, true);
++        const vk_subbuffer d_buf  = ggml_vk_tensor_subbuffer(ctx, mixed, true);
++
++        const vk_x5_hc_few_push_constants pc = {
++            n_embd,
++            n_rows,
++            (uint32_t) lo->ne[0],
++            ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++            ggml_vk_nb_elem(gamma, 1),
++            ggml_vk_nb_elem(lo_in, 1),
++            ggml_vk_nb_elem(mixed, 1),
++            ggml_get_op_params_f32(lo_in, 0),
++            ggml_get_op_params_f32(mixed, 0),
++            eps,
++        };
++
++        ggml_vk_dispatch_pipeline(ctx, subctx, down, { wd_buf, x_buf, g_buf, m_buf, o_buf }, pc, { n_rows, 4, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_dispatch_pipeline(ctx, subctx, gate, { wu_buf, o_buf, x_buf, g_buf, m_buf, d_buf, l_buf }, pc, { n_embd, 1, 1 });
++        return;
++    }
++
+     {
+         vk_pipeline pipeline = ctx->device->pipeline_x5_hc_down;
+ 
+@@ -17497,7 +17547,7 @@ static bool ggml_vk_can_fuse_x5_hc_mix(const ggml_backend_vk_context * ctx, cons
+         return t->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(t) && get_misalign_bytes(ctx, t) == 0;
+     };
+ 
+-    return x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 && x->ne[2] > 32 &&
++    return x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 && ggml_vk_x5_hc_tokens_ok(ctx, x->ne[2]) &&
+            rms_n->type == GGML_TYPE_F32 && rms_n->src[1] == nullptr &&
+            f32_ok(x) && f32_ok(gamma) && gamma->ne[0] == 2048 && gamma->ne[1] == 4 &&
+            q8_ok(w_down) && w_down->ne[0] == 8192 && w_down->ne[1] == 260 && w_down->ne[2] == 1 &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a2ddb0679f2a1e9442b2760d3649a5f37636db64..a6085319204fc5472708b55126334fa4a0f9df11 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1154,6 +1154,8 @@ void process_shaders() {
+     // gated delta net conv + silu + conv history, see ggml_vk_x5_conv_find()
+     string_to_spv("x5_conv", "x5_conv.comp", {}, true);
+     string_to_spv("x5_hc_down", "x5_hc_down.comp", {}, true, true);
++    string_to_spv("x5_hc_down_few", "x5_hc_down_few.comp", {});
++    string_to_spv("x5_hc_gate_few", "x5_hc_gate_few.comp", {});
+     for (const std::string tname : {"bf16", "q8_0", "q2_k", "q4_k", "q5_k", "q6_k", "iq4_xs"}) {
+         string_to_spv("x5_mv_" + tname, "x5_mv.comp", merge_maps(base_dict, {{"DATA_A_" + to_uppercase(tname), "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down_few.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down_few.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e5669422eb96a709de754bdb3929c77f815bce2
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down_few.comp
+@@ -0,0 +1,51 @@
++#version 450
++
++// part[r, t, s] = sum_i W_down[r, s * n_embd + i] * x[i, s, t] * rinv[t, s] * gamma[i, s]
++//
++// with rinv = inversesqrt(ms + eps), ms from x5_hc_norm.comp or x5_hc_post.comp. x5_hc_gate_few.comp adds the 4 streams.
++// A workgroup computes one stream of 8 rows, so that shared memory has to hold only a quarter of the vectors.
++
++#extension GL_GOOGLE_include_directive : require
++#include "x5_hc_few.glsl"
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly  buffer W  { uint  data_w[]; };
++layout(binding = 1, std430) readonly  buffer X  { vec4  data_x[]; };
++layout(binding = 2, std430) readonly  buffer G  { vec4  data_g[]; };
++layout(binding = 3, std430) readonly  buffer MS { float data_ms[]; };
++layout(binding = 4, std430) writeonly buffer P  { float data_part[]; };
++
++const uint UNITS = 32; // of a row in one stream
++
++shared uvec2 bsh[N * UNITS * BSTRIDE];
++
++void main() {
++    const uint id     = gl_LocalInvocationID.x;
++    const uint unit   = id % UNITS;
++    const uint row    = gl_WorkGroupID.x * (gl_WorkGroupSize.x / UNITS) + id / UNITS;
++    const uint stream = gl_WorkGroupID.y;
++
++    [[unroll]] for (uint i = 0; i < 2; ++i) {
++        const uint k4 = i * 256 + id;
++        const vec4 g  = data_g[stream * nbg1 / 4 + k4];
++        [[unroll]] for (uint t = 0; t < N; ++t) {
++            const vec4 v = data_x[(t * nbx2 + stream * nbx1) / 4 + k4] * g * inversesqrt(data_ms[t * 4 + stream] + eps);
++            bsh[(t * UNITS + k4 / 16) * BSTRIDE + k4 % 16] = pack4(v);
++        }
++    }
++    const uint base = ((min(row, n_rows - 1) * 4 + stream) * UNITS + unit) * UNITW;
++    [[unroll]] for (uint i = 0; i < UNITW; ++i) {
++        w[i] = data_w[base + i];
++    }
++    barrier();
++
++    DOT_UNIT(acc, UNITS, unit)
++
++    [[unroll]] for (uint t = 0; t < N; ++t) {
++        const float v = subgroupClusteredAdd(acc[t], 32);
++        if (unit == t && row < n_rows) {
++            data_part[(t * n_rows + row) * 4 + stream] = v;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_few.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_few.glsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2c00ef8d0a9b1f8b87bc8605a5bf3ca802003a0
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_few.glsl
+@@ -0,0 +1,69 @@
++// what x5_hc_down_few.comp and x5_hc_gate_few.comp share: the hyper-connection mix of qwen4exp for few tokens (generation),
++// see ggml_vk_x5_hc_mix(). The matrices are q8_0, every invocation owns one unit of a row: two blocks, 64 weights in 17 words.
++// The vectors are in shared memory. With more rows per invocation there are fewer waves in flight, and it is slower.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_KHR_shader_subgroup_clustered : require
++
++layout(constant_id = 0) const uint N = 4; // tokens, up to 8
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;            // 2048, one stream
++    uint n_rows;            // rows of W_down
++    uint n_silu;            // the first of them are the input of W_up, the others an output of the graph
++
++    uint nbx1; uint nbx2;   // x: one stream, one token
++    uint nbg1;              // gamma: one stream
++    uint nbl1;              // lo: one token
++    uint nbd1;              // mixed: one token
++
++    float scale_lo;
++    float scale;
++    float eps;
++};
++
++const uint UNIT    = 64;
++const uint UNITW   = 17;
++const uint BSTRIDE = UNIT / 4 + 1; // uvec2 per unit of a vector in shared memory, one more than it has keeps the units in different banks
++
++uint w[UNITW];
++
++// 32 weights as q / 256, in pairs: 0 and 2, 1 and 3 of every four. Two unsigned integers below 256 in the bytes 0 and 2:
++// with the exponent of 4 the unit of the last place is 1 / 256
++void decode(const uint g, out f16vec2 q[16], out float d) {
++    [[unroll]] for (uint i = 0; i < 8; ++i) {
++        // the scale moves the weights of the first block two bytes off the words
++        const uint v = (g == 0 ? (w[i] >> 16) | (w[i + 1] << 16) : w[9 + i]) ^ 0x80808080u;
++        q[2 * i]     = unpackFloat2x16((v & 0x00FF00FFu) | 0x44004400u) - 4.5hf;
++        q[2 * i + 1] = unpackFloat2x16(((v >> 8) & 0x00FF00FFu) | 0x44004400u) - 4.5hf;
++    }
++    d = 256.0 * (g == 0 ? unpackHalf2x16(w[0]).x : unpackHalf2x16(w[8]).y);
++}
++
++uvec2 pack4(const vec4 v) {
++    return uvec2(packFloat2x16(f16vec2(v.xz)), packFloat2x16(f16vec2(v.yw)));
++}
++
++// the products of the unit in w with the units of the vectors, those of token t start at BSTRIDE * (t * units + unit)
++#define DOT_UNIT(acc, units, unit) \
++    float acc[N]; \
++    [[unroll]] for (uint t = 0; t < N; ++t) { \
++        acc[t] = 0.0; \
++    } \
++    [[unroll]] for (uint g = 0; g < 2; ++g) { \
++        f16vec2 q[16]; \
++        float   d; \
++        decode(g, q, d); \
++        [[unroll]] for (uint t = 0; t < N; ++t) { \
++            f16vec2 s = f16vec2(0.0); \
++            [[unroll]] for (uint i = 0; i < 8; ++i) { \
++                const uvec2 v = bsh[(t * (units) + (unit)) * BSTRIDE + g * 8 + i]; \
++                s = fma(unpackFloat2x16(v.x), q[2 * i],     s); \
++                s = fma(unpackFloat2x16(v.y), q[2 * i + 1], s); \
++            } \
++            acc[t] = fma(d, float(s.x) + float(s.y), acc[t]); \
++        } \
++    }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate_few.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate_few.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e57326c5ba60ff7c793cea200f0ed70cebbe053
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate_few.comp
+@@ -0,0 +1,73 @@
++#version 450
++
++// lo[k, t]       = scale_lo * sum_s part[k, t, s]
++// gate[i, s, t]  = sum_k W_up[s * n_embd + i, k] * silu(lo[k, t])
++// mixed[i, t]    = scale * sum_s x[i, s, t] * rinv[t, s] * gamma[i, s] * sigmoid(gate[i, s, t])
++//
++// with rinv = inversesqrt(ms + eps) and the parts of x5_hc_down_few.comp. A row of W_up has 4 units, 16 neighbor invocations
++// own the rows of the 4 streams at a position i. The ones with unit u compute the output of the tokens u and u + 4.
++
++#extension GL_GOOGLE_include_directive : require
++#include "x5_hc_few.glsl"
++
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly  buffer W  { uint  data_w[]; };
++layout(binding = 1, std430) readonly  buffer P  { vec4  data_part[]; };
++layout(binding = 2, std430) readonly  buffer X  { float data_x[]; };
++layout(binding = 3, std430) readonly  buffer G  { float data_g[]; };
++layout(binding = 4, std430) readonly  buffer MS { float data_ms[]; };
++layout(binding = 5, std430) writeonly buffer D  { float data_d[]; };
++layout(binding = 6, std430) writeonly buffer LO { float data_lo[]; };
++
++const uint UNITS = 4;
++const uint LANES = 16;
++const uint T     = (N + 3) / 4; // tokens per invocation
++
++shared uvec2 bsh[N * UNITS * BSTRIDE];
++
++float lo(const uint t, const uint row) {
++    return scale_lo * dot(data_part[t * n_rows + row], vec4(1.0));
++}
++
++void main() {
++    const uint id     = gl_LocalInvocationID.x;
++    const uint unit   = id % UNITS;
++    const uint stream = (id / UNITS) % 4;
++    const uint pos    = gl_WorkGroupID.x * (gl_WorkGroupSize.x / LANES) + id / LANES;
++
++    // 64 invocations per token copy 4 rows each
++    if (id < N * 64) {
++        const uint t = id / 64;
++        const uint k = id % 64 * 4;
++        const vec4 v = vec4(lo(t, k), lo(t, k + 1), lo(t, k + 2), lo(t, k + 3));
++        bsh[(t * UNITS + k / UNIT) * BSTRIDE + k % UNIT / 4] = pack4(v / (1.0 + exp(-v)));
++    }
++    // the other rows are an output of the graph
++    if (gl_WorkGroupID.x == 0 && id < N * (n_rows - n_silu)) {
++        const uint t = id % N;
++        const uint k = n_silu + id / N;
++        data_lo[t * nbl1 + k] = lo(t, k);
++    }
++
++    float xn[T];
++    [[unroll]] for (uint j = 0; j < T; ++j) {
++        const uint t = min(4 * j + unit, N - 1);
++        xn[j] = data_x[t * nbx2 + stream * nbx1 + pos] * data_g[stream * nbg1 + pos] * inversesqrt(data_ms[t * 4 + stream] + eps);
++    }
++    const uint base = ((stream * n_embd + pos) * UNITS + unit) * UNITW;
++    [[unroll]] for (uint i = 0; i < UNITW; ++i) {
++        w[i] = data_w[base + i];
++    }
++    barrier();
++
++    DOT_UNIT(acc, UNITS, unit)
++
++    [[unroll]] for (uint t = 0; t < N; ++t) {
++        const float gate  = subgroupClusteredAdd(acc[t], 4);
++        const float mixed = subgroupClusteredAdd(t % 4 == unit ? xn[t / 4] / (1.0 + exp(-gate)) : 0.0, 16);
++        if (id % LANES == t) {
++            data_d[t * nbd1 + pos] = scale * mixed;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
+index 90a8bb28a30856183134d9f2763139010d80f8b2..e726d379f7218edcf62dd80fd526cb7005879331 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_mv.comp
+@@ -4,7 +4,7 @@
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_KHR_shader_subgroup_clustered : require
+ 
+-// Matrix-vector product on RDNA3, wave64, for the matrices of qwen4exp in generation: the dense ones over up to 4 vectors,
++// Matrix-vector product on RDNA3, wave64, for the matrices of qwen4exp in generation: the dense ones over up to 8 vectors,
+ // and with MUL_MAT_ID the experts over up to 4 tokens. Tokens that follow each other share a part of their experts,
+ // a workgroup computes its expert for all tokens that use it.
+ // Every invocation owns one unit of 256 weights (Q8_0: 64) in each of R rows and loads them all at once, so that neighbor
+@@ -392,7 +392,7 @@ uint d_offset(const uint j) {
+     return col_slot[j] * p.stride_d + (p.expert_i1 + j) * p.batch_stride_d;
+ }
+ #else
+-const bool col_used[4] = { true, true, true, true };
++const bool col_used[8] = { true, true, true, true, true, true, true, true };
+ 
+ uint b_offset0;
+ uint d_offset0;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 38b8d140f04f4900a0667c5702ca17a4e4d4b90b..2cb5f2c04d1f0f5714d427a7af3c8f4712ca7c7c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13621,7 +13621,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // the hc mix of qwen4exp at its real shape, with a partial last token tile (x5_hc_gate.comp
+     // takes 128 tokens per workgroup, so 129 and 191 check its second tile)
+-    for (int64_t n_tokens : {33, 64, 100, 129, 191, 1024}) {
++    for (int64_t n_tokens : {1, 2, 3, 4, 5, 7, 8, 9, 33, 64, 100, 129, 191, 1024}) {
+         test_cases.emplace_back(new test_x5_hc_mix(n_tokens));
+     }
+ 
+@@ -17560,7 +17560,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+ 
+     // experts at generation size, 256 experts so that the weights do not stay in the cache
+     for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS}) {
+-        for (int n : {1, 2, 3}) {
++        for (int n : {1, 2, 3, 4}) {
+             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false,  512, n, 2048));
+             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 2048, n,  512));
+         }
+@@ -17571,7 +17571,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     for (const x5_shape & t : { x5_shape{GGML_TYPE_Q5_K, 12288, 2048}, {GGML_TYPE_Q4_K, 12288, 2048}, {GGML_TYPE_IQ4_XS, 12288, 2048},
+                                 {GGML_TYPE_Q5_K, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256}, {GGML_TYPE_Q8_0, 2048, 512}, {GGML_TYPE_Q8_0, 512, 2048}, {GGML_TYPE_Q8_0, 260, 8192},
+                                 {GGML_TYPE_Q4_K, 2048, 4096}, {GGML_TYPE_IQ4_XS, 8192, 2048}, {GGML_TYPE_IQ4_XS, 2048, 4096}, {GGML_TYPE_Q2_K, 248320, 2048}, {GGML_TYPE_Q6_K, 2048, 4096}, {GGML_TYPE_BF16, 512, 2048}, {GGML_TYPE_BF16, 256, 2048}, {GGML_TYPE_BF16, 8192, 2048} }) {
+-        for (int n : {1, 2, 3, 4}) {
++        for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+             test_cases.emplace_back(new test_mul_mat(t.type, GGML_TYPE_F32, t.m, n, t.k, {1, 1}, {1, 1}));
+         }
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 383adfdd0d1e680905523cb6dd1a14d9c56f9ff9..810920c85d7a1eb4f0a5360e8fbffab476e9c7a7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4556,9 +4556,8 @@ private:
+                             for (int offset : checkpoint_offsets) {
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+-                                    // up to 8 tokens are faster in two batches, the kernels for few tokens take 4
+                                     const int n_all = batch.size() + n_ckpt_back;
+-                                    if (can_ckpt_back && n_last == n_ckpt_back && n_all > 8 && n_all <= n_ubatch) {
++                                    if (can_ckpt_back && n_last == n_ckpt_back && n_all <= n_ubatch) {
+                                         slot.n_ckpt_back = n_ckpt_back;
+                                         break;
+                                     }

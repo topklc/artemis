@@ -1,0 +1,539 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 11:36:42 -0500
+Subject: [PATCH] server: copy context checkpoints out of the staging buffer in
+ the background
+
+The GPU copies the state of the recurrent layers (70 MiB) to a staging buffer,
+and the CPU from there to the checkpoint. The caller waited for both, twice per
+message. Now a thread makes the second copy, and whoever uses, moves or frees
+the data waits for it (common_prompt_checkpoint::wait_tgt). One thread, because
+more of them slow down the start of the prompt.
+
+A checkpoint takes 2.6-2.9 instead of 6.4-7.0 ms of the server's time. Waiting
+time of follow-ups with 5 tokens -5.3 ms (-7%), with 24 tokens -5.5 ms (-2.5%).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/common.cpp                            | 22 +++++++-
+ common/common.h                              | 18 ++++++-
+ ggml/include/ggml-backend.h                  |  7 +++
+ ggml/src/ggml-backend.cpp                    | 53 ++++++++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp | 26 ++++++++--
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |  2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h     |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 16 ++++++
+ include/llama.h                              | 10 ++++
+ src/llama-context.cpp                        | 20 ++++++--
+ src/llama-context.h                          |  2 +-
+ tests/llama-context/cases-rs.cpp             |  8 ++-
+ tools/server/server-context.cpp              |  5 +-
+ 13 files changed, 174 insertions(+), 16 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 2148fef168bdb77e415b00cd48ee582fc9f2a1b3..4360570e0c6793f7138ac77827523aa19bf9cc12 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2440,6 +2440,7 @@ void common_prompt_checkpoint::clear() {
+     pos_min = 0;
+     pos_max = 0;
+ 
++    copy_tgt.reset();
+     data_tgt.clear();
+     data_dft.clear();
+     data_spec.clear();
+@@ -2457,11 +2458,14 @@ void common_prompt_checkpoint::update_pos(
+ void common_prompt_checkpoint::update_tgt(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+-        llama_state_seq_flags flags) {
++        llama_state_seq_flags flags,
++        bool background) {
+     if (ctx == nullptr) {
+         return;
+     }
+ 
++    copy_tgt.reset();
++
+     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+ 
+     if (data_tgt.capacity() < ckpt_size) {
+@@ -2469,12 +2473,23 @@ void common_prompt_checkpoint::update_tgt(
+     }
+     data_tgt.resize(ckpt_size);
+ 
+-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
++    size_t n = 0;
++    if (background) {
++        ggml_backend_copy_t copy = nullptr;
++        n = llama_state_seq_get_data_background(ctx, data_tgt.data(), ckpt_size, seq_id, flags, &copy);
++        copy_tgt.reset(copy);
++    } else {
++        n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
++    }
+     if (n != ckpt_size) {
+         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+     }
+ }
+ 
++void common_prompt_checkpoint::wait_tgt() const {
++    ggml_backend_copy_wait(copy_tgt.get());
++}
++
+ void common_prompt_checkpoint::update_dft(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+@@ -2505,6 +2520,8 @@ bool common_prompt_checkpoint::load_tgt(
+         return true;
+     }
+ 
++    wait_tgt();
++
+     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+     return n == data_tgt.size();
+ }
+@@ -2526,6 +2543,7 @@ bool common_prompt_checkpoint::load_dft(
+ }
+ 
+ void common_prompt_checkpoint::clear_tgt() {
++    copy_tgt.reset();
+     data_tgt.clear();
+ }
+ 
+diff --git a/common/common.h b/common/common.h
+index 2809693b8c35347c8113774f68e7cd7310c8ff9d..0126aafb99218145f729f46be17b46f184719dc9 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -20,6 +20,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <cstdio>
++#include <memory>
+ #include <new>
+ 
+ #if defined(__APPLE__)
+@@ -1370,7 +1371,7 @@ struct common_prompt_checkpoint {
+     llama_pos pos_min;
+     llama_pos pos_max;
+ 
+-    common_state_data data_tgt;
++    common_state_data data_tgt; // see wait_tgt()
+     common_state_data data_dft;
+ 
+     // (optional) speculative-decoding implementation state stashed with the checkpoint
+@@ -1387,10 +1388,15 @@ struct common_prompt_checkpoint {
+             llama_pos pos_min,
+             llama_pos pos_max);
+ 
++    // with background, a thread can go on to fill data_tgt after the return
+     void update_tgt(
+             llama_context * ctx,
+             llama_seq_id seq_id,
+-            llama_state_seq_flags flags);
++            llama_state_seq_flags flags,
++            bool background = false);
++
++    // to be called before data_tgt is read, moved or resized, its size is always valid
++    void wait_tgt() const;
+ 
+     void update_dft(
+             llama_context * ctx,
+@@ -1410,4 +1416,12 @@ struct common_prompt_checkpoint {
+ 
+     void clear_tgt();
+     void clear_dft();
++
++private:
++    struct copy_deleter {
++        void operator()(ggml_backend_copy_t copy) const { ggml_backend_copy_free(copy); }
++    };
++
++    // after data_tgt: the destructor waits for the thread before it frees the data
++    std::unique_ptr<ggml_backend_copy, copy_deleter> copy_tgt;
+ };
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 4f63999009b9f56034515d89f75ef0c4f3207f0c..31f0e04c8230787a57dffca34d80fde1b30e67ea 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -100,6 +100,13 @@ extern "C" {
+     GGML_API void ggml_backend_tensor_get_n (const struct ggml_tensor * const * tensors,       void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
+     GGML_API void ggml_backend_tensor_memset(      struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+ 
++    // Like ggml_backend_tensor_get_n, but the last copy to data can go on in the background. The tensors can be changed at once,
++    // data must not be used, moved or freed before ggml_backend_copy_wait. The result is NULL if data is complete already.
++    typedef struct ggml_backend_copy * ggml_backend_copy_t;
++    GGML_API ggml_backend_copy_t ggml_backend_tensor_get_n_background(const struct ggml_tensor * const * tensors, void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
++    GGML_API void                ggml_backend_copy_wait(ggml_backend_copy_t copy); // can be called again, and by several threads
++    GGML_API void                ggml_backend_copy_free(ggml_backend_copy_t copy); // waits for the end of the copy
++
+     GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
+ 
+     GGML_API ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 815e64574fae5063c1f129d67ae25a6899008be2..bcc80222ae8b4f0d833f874e8fea65374270e2d5 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <future>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -756,6 +757,58 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void
+     }
+ }
+ 
++struct ggml_backend_copy {
++    std::shared_future<void> done;
++};
++
++ggml_backend_copy_t ggml_backend_tensor_get_n_background(const struct ggml_tensor * const * tensors, void * data,
++        const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors) {
++    // the backend of the buffers has its own function if it can do this, see ggml_backend_vk_buffer_get_tensor_n_background
++    typedef void (*get_n_background_t)(const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets,
++            const size_t * sizes, size_t n_tensors, std::shared_future<void> & done);
++
++    ggml_backend_buffer_type_t buft = NULL;
++    for (size_t i = 0; i < n_tensors; i++) {
++        ggml_backend_buffer_t buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
++        GGML_ASSERT(buf != NULL && "tensor buffer not set");
++        GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor read out of bounds");
++        if (i > 0 && buf->buft != buft) {
++            buft = NULL;
++            break;
++        }
++        buft = buf->buft;
++    }
++
++    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : NULL;
++    ggml_backend_reg_t reg = dev  ? ggml_backend_dev_backend_reg(dev)  : NULL;
++    const auto get_n = reg ? (get_n_background_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_get_tensor_n_background") : NULL;
++    if (get_n == NULL || ggml_backend_buft_is_host(buft)) {
++        ggml_backend_tensor_get_n(tensors, data, offsets, sizes, data_offsets, n_tensors);
++        return NULL;
++    }
++
++    std::vector<void *> data_ptrs(n_tensors);
++    for (size_t i = 0; i < n_tensors; i++) {
++        data_ptrs[i] = (char *) data + data_offsets[i];
++    }
++
++    std::shared_future<void> done;
++    get_n(tensors, data_ptrs.data(), offsets, sizes, n_tensors, done);
++    return done.valid() ? new ggml_backend_copy { std::move(done) } : NULL;
++}
++
++void ggml_backend_copy_wait(ggml_backend_copy_t copy) {
++    if (copy != NULL) {
++        std::shared_future<void> done = copy->done;
++        done.wait();
++    }
++}
++
++void ggml_backend_copy_free(ggml_backend_copy_t copy) {
++    ggml_backend_copy_wait(copy);
++    delete copy;
++}
++
+ void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+     GGML_ASSERT(tensor);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 8d7553d0f16624881bb78e4011d68fc118bc59de..e8a1378adaaae3fd737a4f9b1a46cea6a265fe10 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -386,6 +386,10 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
+ }
+ 
+ void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
++    if (device->sync_staging_copy.valid()) {
++        device->sync_staging_copy.wait();
++        device->sync_staging_copy = {};
++    }
+     if (device->sync_staging == nullptr || device->sync_staging->size < size) {
+         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
+         ggml_vk_destroy_buffer(device->sync_staging);
+@@ -413,7 +417,7 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
+ 
+ // Copy the results of a transfer to their destination, large ones with a few threads: a state of the recurrent memory
+ // (a context checkpoint) mostly goes to new memory, where a single thread spends its time on page faults.
+-static void ggml_vk_copy_out(const std::vector<vk_staging_memcpy> & cpys) {
++static void ggml_vk_copy_out(const std::vector<vk_staging_memcpy> & cpys, size_t max_threads = 4) {
+     constexpr size_t piece = 1024*1024;
+ 
+     size_t total = 0;
+@@ -421,7 +425,7 @@ static void ggml_vk_copy_out(const std::vector<vk_staging_memcpy> & cpys) {
+         total += cpy.n;
+     }
+ 
+-    const size_t n_threads = total >= 16*piece ? std::min<size_t>(4, std::max(1u, std::thread::hardware_concurrency()/2)) : 1;
++    const size_t n_threads = total >= 16*piece ? std::min<size_t>(max_threads, std::max(1u, std::thread::hardware_concurrency()/2)) : 1;
+     if (n_threads == 1) {
+         for (const auto & cpy : cpys) {
+             memcpy(cpy.dst, cpy.src, cpy.n);
+@@ -454,7 +458,8 @@ static void ggml_vk_copy_out(const std::vector<vk_staging_memcpy> & cpys) {
+     }
+ }
+ 
+-static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
++// With done, the copies out of the staging buffer go on in a thread. Only one: more would slow down the caller, which goes on.
++static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx, std::shared_future<void> * done = nullptr) {
+     ggml_vk_ctx_end(subctx);
+ 
+     for (auto & cpy : subctx->in_memcpys) {
+@@ -470,6 +475,11 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
++    if (done != nullptr) {
++        *done = std::async(std::launch::async, [cpys = std::move(subctx->out_memcpys)]() { ggml_vk_copy_out(cpys, 1); }).share();
++        subctx->out_memcpys.clear();
++        return;
++    }
+     ggml_vk_copy_out(subctx->out_memcpys);
+ }
+ 
+@@ -997,7 +1007,8 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
+     }
+ }
+ 
+-void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
++// With done, the last part can go on in a thread that writes to the hosts of the regions, until then done is not ready.
++void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n, std::shared_future<void> * done) {
+     VK_LOG_DEBUG("ggml_vk_buffer_read_n(" << n << ")");
+     std::vector<vk_buffer_region> direct;
+     std::vector<vk_buffer_region> pending;
+@@ -1053,8 +1064,13 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
+         size_t staging_offset = 0;
+         const size_t recorded = ggml_vk_buffer_read_n_async(subctx, pending.data() + i, pending.size() - i, &device->sync_staging, &staging_offset);
+         GGML_ASSERT(recorded > 0);
+-        ggml_vk_submit_sync(device, subctx);
+         i += recorded;
++        if (done != nullptr && i == pending.size() && staging_offset > 0) {
++            ggml_vk_submit_sync(device, subctx, done);
++            device->sync_staging_copy = *done;
++        } else {
++            ggml_vk_submit_sync(device, subctx);
++        }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 98ed8d1794ac0dec271604a1b55b508a42302cf0..ec2a48b2c4340b85b38eb7b91812a02ba56b0f86 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -63,7 +63,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
+ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * regions, size_t n, vk_buffer * staging = nullptr, size_t * staging_offset = nullptr);
+ void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region * regions, size_t n);
+ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n);
+-void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n);
++void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n, std::shared_future<void> * done = nullptr);
+ void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n);
+ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size);
+ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index ac8f78b0c63e11ee925bbbb4a09e87943d0e9f66..08ed70600161b0467e10acbe815e090443651698 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1185,6 +1185,7 @@ struct vk_device_struct {
+ 
+     vk::Fence fence;
+     vk_buffer sync_staging;
++    std::shared_future<void> sync_staging_copy; // a thread copies data out of sync_staging, see ggml_vk_buffer_read_n
+ 
+     vk_buffer iq_grid_buf;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 92826696825f3b2b1635ddf6e37a80afc8e61538..ea1b50a57bff34b23213ecbb84ba46d519d1bc43 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17190,6 +17190,16 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
+     UNUSED(buffer);
+ }
+ 
++static void ggml_backend_vk_buffer_get_tensor_n_background(const ggml_tensor * const * tensors, void * const * data, const size_t * offsets,
++                                                           const size_t * sizes, size_t n_tensors, std::shared_future<void> & done) {
++    VK_LOG_DEBUG("ggml_backend_vk_buffer_get_tensor_n_background(" << n_tensors << ")");
++    std::vector<vk_buffer_region> regions(n_tensors);
++    for (size_t i = 0; i < n_tensors; i++) {
++        regions[i] = { ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], data[i], sizes[i] };
++    }
++    ggml_vk_buffer_read_n(regions.data(), n_tensors, &done);
++}
++
+ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_cpy_tensor_n(" << buffer << ", " << n_tensors << ")");
+     for (size_t i = 0; i < n_tensors; i++) {
+@@ -21517,6 +21527,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_buffer_get_tensor_n_background") == 0) {
++        return (void *) ggml_backend_vk_buffer_get_tensor_n_background;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
+@@ -21761,6 +21774,9 @@ vk_device_struct::~vk_device_struct() {
+ 
+     device.destroyFence(fence);
+ 
++    if (sync_staging_copy.valid()) {
++        sync_staging_copy.wait();
++    }
+     ggml_vk_destroy_buffer(sync_staging);
+     ggml_vk_destroy_buffer(iq_grid_buf);
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 4c57699d5db4370dfe30c4360db693ffa377981a..a99c707de0daa6ad1d7f57ec40b7b39d47597e18 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -954,6 +954,16 @@ extern "C" {
+                     llama_seq_id   seq_id,
+            llama_state_seq_flags   flags);
+ 
++    // Like llama_state_seq_get_data_ext, but the last copy to dst can go on in the background: with *copy != NULL,
++    // dst must not be used, moved or freed before ggml_backend_copy_wait(*copy). The caller frees *copy.
++    LLAMA_API size_t llama_state_seq_get_data_background(
++            struct llama_context * ctx,
++                         uint8_t * dst,
++                          size_t   size,
++                    llama_seq_id   seq_id,
++           llama_state_seq_flags   flags,
++             ggml_backend_copy_t * copy);
++
+     LLAMA_API size_t llama_state_seq_set_data_ext(
+             struct llama_context * ctx,
+                    const uint8_t * src,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5079e13d2f671e7a073201eee876a17e7cd2f694..a136d57ccdb24b39ff68b8f3eb73a33c50b162ba 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3550,7 +3550,7 @@ private:
+ class llama_io_write_host : public llama_io_write_i {
+ public:
+     llama_io_write_host(
+-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
++            uint8_t * p, size_t len, ggml_backend_copy_t * copy = nullptr) : ptr(p), base_ptr(p), buf_size(len), copy(copy) {}
+ 
+     ~llama_io_write_host() {
+         if (winfos.empty()) {
+@@ -3574,6 +3574,10 @@ public:
+         }
+ 
+         std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
++        if (copy != nullptr) {
++            *copy = ggml_backend_tensor_get_n_background(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
++            return;
++        }
+         ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+     }
+ 
+@@ -3617,6 +3621,8 @@ private:
+         size_t offset;
+     };
+     std::vector<write_info> winfos;
++
++    ggml_backend_copy_t * copy; // not NULL: the last copy of the tensors can go on in the background
+ };
+ 
+ class llama_io_read_host : public llama_io_read_i {
+@@ -4106,12 +4112,12 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+     }
+ }
+ 
+-size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
++size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, ggml_backend_copy_t * copy) {
+     std::unique_ptr<llama_io_write_i> io;
+     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+     } else {
+-        io = std::make_unique<llama_io_write_host>(dst, size);
++        io = std::make_unique<llama_io_write_host>(dst, size, copy);
+     }
+ 
+     try {
+@@ -5313,6 +5319,14 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
+ 
+     return ctx->state_seq_get_data(seq_id, dst, size, flags);
+ }
++
++size_t llama_state_seq_get_data_background(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, ggml_backend_copy_t * copy) {
++    *copy = nullptr;
++    ctx->synchronize();
++
++    return ctx->state_seq_get_data(seq_id, dst, size, flags, copy);
++}
++
+ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     ctx->synchronize();
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index c01a3c496291a8bc26d57d11f2eb882c584aa850..9edc367dc8593a07ea731619c675a91605432bb0 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -181,7 +181,7 @@ struct llama_context {
+ 
+     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
+ 
+-    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
++    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags, ggml_backend_copy_t * copy = nullptr);
+     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+ 
+     bool state_load_file(
+diff --git a/tests/llama-context/cases-rs.cpp b/tests/llama-context/cases-rs.cpp
+index e5b20bab5167b6ad61ab31ddf609699f14fb8cac..2f1a2e0621db540a3dff510f8a77905e56b6eecf 100644
+--- a/tests/llama-context/cases-rs.cpp
++++ b/tests/llama-context/cases-rs.cpp
+@@ -252,9 +252,15 @@ struct case_rollback : ctx_test {
+ 
+         // Save the rolled-back state and restore it into a fresh context.
+         common_prompt_checkpoint ckpt;
+-        ckpt.update_tgt(ctx_src.get(), 0, 0);
++        ckpt.update_tgt(ctx_src.get(), 0, 0, /*background =*/ true);
+         ckpt.load_tgt(ctx_dst.get(), 0, 0);
+ 
++        // a copy that goes on in the background ends with the same data
++        common_prompt_checkpoint ckpt_sync;
++        ckpt_sync.update_tgt(ctx_src.get(), 0, 0);
++        ckpt.wait_tgt();
++        CTX_REQUIRE(ckpt.data_tgt == ckpt_sync.data_tgt, "a background checkpoint has other data");
++
+         // exact match - the same context configuration replaying the same tokens
+         constexpr float nmse_eps = 0.0;
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b2816d02c5e4becb35228fc61f6cd643c4b085ca..830d1765e2901b7205a4b15685c6d2e916717102 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2766,6 +2766,7 @@ private:
+         const auto recycle = [&](const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+             // the prompt cache can still use the checkpoint
+             if (ckpt.use_count() == 1 && ckpt->data_tgt.size() > spare.size()) {
++                ckpt->wait_tgt();
+                 spare = std::move(std::const_pointer_cast<common_prompt_checkpoint>(ckpt)->data_tgt);
+             }
+         };
+@@ -2835,10 +2836,11 @@ private:
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
+         cur.data_tgt = std::move(spare);
+-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec, is_decoded ? n_tokens_cur : 0);
++        // last, because the other copies would wait for the end of a copy in the background
++        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, /*background =*/ true);
+ 
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
+@@ -2908,6 +2910,7 @@ private:
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
++            cur.wait_tgt();
+             ckpt_write_buf(ofs, cur.data_tgt,  n_written);
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);

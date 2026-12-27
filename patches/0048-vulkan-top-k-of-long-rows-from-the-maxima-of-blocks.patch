@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 11:06:39 -0500
+Subject: [PATCH] vulkan: top-k of long rows from the maxima of blocks
+
+Radix-select reads a row five times in a single workgroup, so one row uses only
+one of the 8 shader cores. The k best values are in the k blocks with the best
+maxima: all cores compute the maxima of blocks of 32 values, and only the best
+k blocks go through radix-select.
+
+The 256 best of 248,320 tokens: 1 row 150 -> 37 us, 4 rows 284 -> 61 us.
+Round of generation -173 +- 40 us (1261 rounds, same texts).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 46 +++++++++++++++++++
+ .../vulkan-shaders/topk_block_max.comp        | 37 +++++++++++++++
+ .../vulkan-shaders/topk_radix_select.comp     | 46 ++++++++++++++++---
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  1 +
+ tests/test-backend-ops.cpp                    | 11 +++++
+ 6 files changed, 137 insertions(+), 6 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/topk_block_max.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index d20f2256f658af686a619f7f805fb6ceb097f20a..2e1d98fccf0a4ec71a36a71a52748c0ee7f16c8c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1068,6 +1068,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
+     vk_pipeline pipeline_topk_radix_f32;
+     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
++    vk_pipeline pipeline_topk_block_max;    // long rows: the maxima of blocks of 32 values
++    vk_pipeline pipeline_topk_radix_blocks; // long rows: top-k of the best blocks
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_sum_rows_short_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8116ed2512b1010b1fe83f2d26684b2ccccc7b8d..9ab5a769f5e9d747ca1270ee1ebb6f4eead3c4d5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4647,6 +4647,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
++
++                // maxima of the blocks, the best k blocks, the best k of their values
++                if (device->uma && device->architecture == vk_device_architecture::AMD_RDNA3) {
++                    ggml_vk_create_pipeline(device, device->pipeline_topk_block_max, "topk_block_max_f32", topk_block_max_f32_len, topk_block_max_f32_data, "main", 2, sizeof(vk_op_topk_radix_push_constants), {64, 1, 1}, {64}, 1, true);
++                    ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_blocks, "topk_radix_blocks", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 2, device->subgroup_size}, 1, true, true, device->subgroup_size);
++                }
+             } else {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
+@@ -15132,6 +15138,46 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+         GGML_ASSERT(pipeline != nullptr);
+ 
++        // Radix-select reads a row five times in a single workgroup. The k best values are in the k blocks with the best
++        // maxima, so long rows are read once by all shader cores, and only the best blocks go through radix-select.
++        const uint32_t block    = 32;
++        const uint32_t n_blocks = ncols / block;
++        if (ctx->device->pipeline_topk_block_max != nullptr && ncols % block == 0 && k <= 512 && n_blocks >= 4*k && nrows <= 64) {
++            const size_t align    = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
++            const size_t size_max = ROUNDUP_POW2(size_t{ n_blocks } * nrows * sizeof(float), align);
++            const size_t size_ids = size_t{ k } * nrows * sizeof(int);
++
++            if (ctx->prealloc_size_x < size_max + size_ids) {
++                ctx->prealloc_size_x = size_max + size_ids;
++                ggml_vk_preallocate_buffers(ctx, subctx);
++            }
++            if (ctx->prealloc_x_need_sync) {
++                ggml_vk_sync_buffers(ctx, subctx);
++            }
++
++            const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src0);
++            const vk_subbuffer out_buf = ggml_vk_tensor_subbuffer(ctx, dst);
++            const vk_subbuffer max_buf = { ctx->prealloc_x, 0,        size_max };
++            const vk_subbuffer ids_buf = { ctx->prealloc_x, size_max, size_ids };
++
++            vk_pipeline pipeline_max    = ctx->device->pipeline_topk_block_max;
++            vk_pipeline pipeline_blocks = ctx->device->pipeline_topk_radix_blocks;
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline_max,    1);
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline,        1);
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline_blocks, 1);
++
++            const vk_op_topk_radix_push_constants pc_max    { n_blocks,  k, nrows, 0, 0,        0 };
++            const vk_op_topk_radix_push_constants pc_blocks { k * block, k, nrows, 0, n_blocks, 0 };
++
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_max, { src_buf, max_buf }, pc_max, { n_blocks, nrows, 1 });
++            ggml_vk_sync_buffers(ctx, subctx);
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { max_buf, ids_buf, max_buf, max_buf, max_buf }, pc_max, { pipeline->wg_denoms[0], nrows, 1 });
++            ggml_vk_sync_buffers(ctx, subctx);
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_blocks, { src_buf, out_buf, ids_buf, ids_buf, ids_buf }, pc_blocks, { pipeline_blocks->wg_denoms[0], nrows, 1 });
++            ctx->prealloc_x_need_sync = true;
++            return;
++        }
++
+         if (ctx->prealloc_x_need_sync) {
+             ggml_vk_sync_buffers(ctx, subctx);
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_block_max.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_block_max.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8476d0ad4ef087e0dfddb1124837eb4526ebd515
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_block_max.comp
+@@ -0,0 +1,37 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++
++// the largest value of each block of 32 values, for the top-k of long rows (see ggml_vk_topk)
++
++#define BLOCK 32
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout (binding = 0) readonly buffer A  {vec4  data_a[];}; // [n_blocks*BLOCK, nrows]
++layout (binding = 1) writeonly buffer D {float data_d[];}; // [n_blocks, nrows]
++
++layout (push_constant) uniform parameter {
++    uint n_blocks;
++    uint k;
++    uint nrows;
++    uint pad0;
++    uint pad1;
++    uint pad2;
++} p;
++
++void main() {
++    const uint block = gl_GlobalInvocationID.x;
++    const uint row   = gl_GlobalInvocationID.y;
++    if (block >= p.n_blocks) {
++        return;
++    }
++    const uint idx = row * p.n_blocks + block;
++
++    float res = uintBitsToFloat(0xFF800000u); // -inf
++    [[unroll]] for (uint i = 0; i < BLOCK / 4; ++i) {
++        const vec4 v = data_a[idx * (BLOCK / 4) + i];
++        res = max(res, max(max(v.x, v.y), max(v.z, v.w)));
++    }
++    data_d[idx] = res;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+index 4ba656ec99507e05fee892d69cd7f48c9b45e090..046355fcbd9048faa9c6761d6d367ec604f3c9b0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+@@ -10,7 +10,7 @@
+ #include "types.glsl"
+ 
+ layout(constant_id = 0) const int BLOCK_SIZE = 1024;
+-layout(constant_id = 1) const int QSA = 0; // 1: fuse the qwen4 QSA indexer gather + f16 mask
++layout(constant_id = 1) const int QSA = 0; // 1: fuse the qwen4 QSA indexer gather + f16 mask, 2: only the given blocks of 32 values of each row
+ #if USE_SUBGROUPS
+ layout(constant_id = 2) const int SUBGROUP_SIZE = 32;
+ 
+@@ -21,7 +21,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (binding = 0) readonly buffer A  {float     data_a[];};   // input values, or QSA block scores [n_tps, n_blocks, n_stream]
+ layout (binding = 1) writeonly buffer D {int       data_d[];};   // [k, ...]
+-layout (binding = 2) readonly buffer CB {int       cell_blk[];}; // QSA: cell->block map [n_kv, n_stream]
++layout (binding = 2) readonly buffer CB {int       cell_blk[];}; // QSA: cell->block map [n_kv, n_stream], blocks: [ncols/32, nrows]
+ layout (binding = 3) readonly buffer M  {float16_t mask[];};     // QSA: raw f16 kq_mask [n_kv, n_tps, n_stream]
+ layout (binding = 4) buffer S           {float     scratch[];};  // QSA: [nrows, n_kv] gathered inputs
+ 
+@@ -30,7 +30,7 @@ layout (push_constant) uniform parameter {
+     uint k;
+     uint nrows;
+     uint n_tps;    // QSA only
+-    uint n_blocks; // QSA only
++    uint n_blocks; // QSA only, blocks: number of blocks of a full row
+     uint n_stream; // QSA only
+ } p;
+ 
+@@ -43,6 +43,10 @@ shared uint sh_bucket;
+ shared uint sh_above;
+ shared uint sh_tied;
+ shared uint out_count;
++
++#define BLOCK 32
++#define MAX_BLOCKS 512
++shared uint sh_blocks[QSA == 2 ? 2 * MAX_BLOCKS : 1]; // sorted ids, then the ids as they are given
+ #if USE_SUBGROUPS
+ shared uint sg_tied[NUM_SUBGROUPS];
+ #else
+@@ -74,6 +78,9 @@ float load(uint row, uint i, bool first) {
+     if (QSA == 0) {
+         return data_a[row * p.ncols + i];
+     }
++    if (QSA == 2) {
++        return data_a[(row * p.n_blocks + sh_blocks[i / BLOCK]) * BLOCK + i % BLOCK];
++    }
+     // materialize the scattered gather on the first pass and reuse it after; each
+     // invocation only touches its own scratch entries, so no barrier is needed
+     const uint off = row * p.ncols + i;
+@@ -85,12 +92,39 @@ float load(uint row, uint i, bool first) {
+     return scratch[off];
+ }
+ 
++// index of element i in the row
++int index(uint i) {
++    return QSA == 2 ? int(sh_blocks[i / BLOCK] * BLOCK + i % BLOCK) : int(i);
++}
++
++// the order of the given blocks depends on the scheduling, sort them: the order of the elements decides between ties
++void sort_blocks(const uint row) {
++    const uint n = p.ncols / BLOCK;
++    for (uint i = gl_LocalInvocationID.x; i < n; i += BLOCK_SIZE) {
++        sh_blocks[MAX_BLOCKS + i] = uint(cell_blk[row * n + i]);
++    }
++    barrier();
++    for (uint i = gl_LocalInvocationID.x; i < n; i += BLOCK_SIZE) {
++        const uint id = sh_blocks[MAX_BLOCKS + i];
++        uint rank = 0;
++        for (uint j = 0; j < n; ++j) {
++            rank += sh_blocks[MAX_BLOCKS + j] < id ? 1u : 0u;
++        }
++        sh_blocks[rank] = id;
++    }
++    barrier();
++}
++
+ // one workgroup per row: radix-select the K-th largest, then compact it plus enough ties
+ void topk(const uint row) {
+     const uint tid = gl_LocalInvocationID.x;
+     const uint ncols = p.ncols;
+     const uint row_out = row * p.k;
+ 
++    if (QSA == 2) {
++        sort_blocks(row);
++    }
++
+     uint prefix  = 0;     // fixed high bits of the threshold key
+     uint desired = p.k;   // count still needed from the candidate range
+ 
+@@ -196,7 +230,7 @@ void topk(const uint row) {
+     if (all_ties) {
+         for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+             if (f2ui(load(row, i, false)) >= threshold) {
+-                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
++                data_d[row_out + atomicAdd(out_count, 1u)] = index(i);
+             }
+         }
+         return;
+@@ -207,7 +241,7 @@ void topk(const uint row) {
+     for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+         const uint key = f2ui(load(row, i, false));
+         if (key > threshold) {
+-            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
++            data_d[row_out + atomicAdd(out_count, 1u)] = index(i);
+         }
+         ct += key == threshold ? 1u : 0u;
+     }
+@@ -251,7 +285,7 @@ void topk(const uint row) {
+     const uint pos_end = min(p.k, pos + ct);
+     for (uint i = tid; i < ncols && pos < pos_end; i += BLOCK_SIZE) {
+         if (f2ui(load(row, i, false)) == threshold) {
+-            data_d[row_out + pos++] = int(i);
++            data_d[row_out + pos++] = index(i);
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a6085319204fc5472708b55126334fa4a0f9df11..d942d1ab72e8fe32b17d41ef9d0089b9ba310133 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1125,6 +1125,7 @@ void process_shaders() {
+     string_to_spv("topk_argsort_f32", "topk_argsort.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_nary_search_f32", "topk_nary_search.comp", {{"A_TYPE", "float"}});
+     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
++    string_to_spv("topk_block_max_f32", "topk_block_max.comp", {});
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+ 
+     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 22faea11dcb14e8a544b67dbb7c548e46e0b41ba..d40547a61e727eeb754152c2d9a2c61a6d756256 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16385,6 +16385,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+ 
++    // long rows, in blocks on some devices
++    for (int nrows : {1, 4, 9}) {
++        for (bool ties : {false, true}) {
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, nrows, 1, 1}, 256, ties));
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 98304, nrows, 1, 1}, 256, ties));
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, nrows, 1, 1}, 512, ties));
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  8192, nrows, 1, 1},  41, ties));
++        }
++    }
++    test_cases.emplace_back(new test_top_k_inf({248320, 3, 1, 1}, 256));
++
+     for (int i = 0; i < 20; ++i) {
+         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
+             if (k <= 1<<i) {

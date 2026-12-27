@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 10:12:31 -0500
+Subject: [PATCH] llama: no extra submissions and waits for the hidden rows of
+ a generated batch
+
+The draft model reads the hidden rows of the target from a device buffer,
+ordered with events. In every round of generation this cost two short
+submissions with a wait on the host:
+- a wait on the device for the last reader of the rows, a prompt that was
+  finished long ago: the first copy of an input waited for it (98 us)
+- reading back the row of the last accepted token (240 us)
+
+Small batches now wait for the reader on the host, where there is nothing
+to wait for, and the last 8 rows of a batch are copied to host memory
+together with its results.
+
+48 pairs of 256 tokens: time per pass -0.61% +- 0.25%, same text 48/48.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp | 35 ++++++++++++++++++++++++++++++++++-
+ src/llama-context.h   |  7 +++++++
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 297c479347ef412e4c25747ecf5669a54bdf8c3d..de75abb3fa6a3f79cc5e47da15cc4e0b6ab73001 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1619,6 +1619,9 @@ void llama_context::layer_inp_dev_alloc() {
+     }
+ }
+ 
++// a generated batch has a few tokens, and only the last row of a prompt is read
++static constexpr int64_t h_nextn_host_max_rows = 8;
++
+ bool llama_context::h_nextn_dev_alloc() {
+     synchronize();
+ 
+@@ -1628,6 +1631,8 @@ bool llama_context::h_nextn_dev_alloc() {
+         h_nextn_backend = nullptr;
+         buf_h_nextn_dev.reset();
+         ctx_h_nextn_dev.reset();
++        buf_h_nextn_host.reset();
++        h_nextn_host_nrows = 0;
+         ev_h_nextn_written_recorded = false;
+         ev_h_nextn_read_recorded    = false;
+     };
+@@ -1668,6 +1673,10 @@ bool llama_context::h_nextn_dev_alloc() {
+         return fail("failed to allocate the h_nextn device buffer");
+     }
+ 
++    if (auto * host_buft = ggml_backend_dev_host_buffer_type(h_nextn_dev_dev)) {
++        buf_h_nextn_host.reset(ggml_backend_buft_alloc_buffer(host_buft, h_nextn_host_max_rows * h_nextn_dev->nb[1]));
++    }
++
+     if (!ev_h_nextn_written) {
+         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
+         ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
+@@ -1708,6 +1717,12 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out)
+     } else {
+         synchronize();
+     }
++    h_nextn_host_used = true;
++    if (row0 >= h_nextn_host_row0 && row0 + n_rows <= h_nextn_host_row0 + h_nextn_host_nrows) {
++        const auto * rows = (const uint8_t *) ggml_backend_buffer_get_base(buf_h_nextn_host.get());
++        memcpy(out, rows + (row0 - h_nextn_host_row0)*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
++        return true;
++    }
+     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+     return true;
+ }
+@@ -1716,6 +1731,9 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
+         return false;
+     }
++    if (row0 < h_nextn_host_row0 + h_nextn_host_nrows && row0 + n_rows > h_nextn_host_row0) {
++        h_nextn_host_nrows = 0;
++    }
+     // a reader may still read these rows
+     if (ev_h_nextn_read_recorded) {
+         ggml_backend_event_synchronize(ev_h_nextn_read.get());
+@@ -2448,8 +2466,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+     }
+     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
++    h_nextn_host_nrows = 0;
+     if (write_h_nextn && ev_h_nextn_read_recorded) {
+-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
++        if (n_tokens_all <= 8) {
++            // generation: the reader was the prompt, which is done. a wait on the device is a submission of its own,
++            // and the first copy of an input would wait for it on the host in every decode
++            ggml_backend_event_synchronize(ev_h_nextn_read.get());
++            ev_h_nextn_read_recorded = false;
++        } else {
++            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
++        }
+     }
+ 
+     do {
+@@ -2647,6 +2673,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+     }
+     if (write_h_nextn) {
++        if (buf_h_nextn_host && h_nextn_host_used) {
++            const int64_t n_rows = std::min<int64_t>(n_tokens_all, h_nextn_host_max_rows);
++            h_nextn_host_row0  = n_tokens_all - n_rows;
++            h_nextn_host_nrows = n_rows;
++            ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, ggml_backend_buffer_get_base(buf_h_nextn_host.get()),
++                    h_nextn_host_row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
++        }
+         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+         ev_h_nextn_written_recorded = true;
+     }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3d5e1fc1e376fab7a8e8d0f2212ad41595f04ba5..26dcdaa0c1c36fb231a727384725ca1ba021dd8b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -511,6 +511,13 @@ private:
+     bool ev_h_nextn_written_recorded = false;
+     bool ev_h_nextn_read_recorded    = false;
+ 
++    // host copy of the last rows of the last decode, made by the device together with the results of the batch
++    // reading a row back on its own costs a submission and a wait
++    ggml_backend_buffer_ptr buf_h_nextn_host;
++    int64_t h_nextn_host_row0  = 0;
++    int64_t h_nextn_host_nrows = 0;     // 0 = no valid rows
++    bool    h_nextn_host_used  = false; // rows have been read from this context
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 

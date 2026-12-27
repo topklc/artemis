@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 03:36:40 -0500
+Subject: [PATCH] vulkan, qwen4exp: run independent steps at the same time
+
+A generation pass had 1074 barriers, but its longest chain of dependent steps
+has 835. Steps that do not depend on each other ran one after another: the
+shared expert after all other experts, q/k/v after the chain of the indexer.
+
+- The model puts them next to each other in the graph, and the reordering
+  looks 40 nodes ahead instead of 20.
+- What such steps read stays allocated until the last of them is done. The
+  allocator gave this memory to one of them, which then had to wait.
+- An activation waits for the MUL it can be fused with. The output of the
+  shared expert joins the sum of the experts.
+- Fix an endless loop in the reordering that needed more and more memory: it
+  happened if one half of an expert pair was scheduled before the pair.
+
+814 barriers and 1533 instead of 1633 steps, ms per pass -1.78% +- 0.49%
+(18 pairs), same text. Reading 4 / 512 new tokens -2.1% / -1.2%, 16 to 256
+within the noise. Same logits as before in batches of 4, 20 and 512.
+Stress test ok, test-backend-ops 27248/27248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 79 ++++++++++++++++++++++++++--
+ src/llama-graph.cpp                  | 12 +++--
+ src/llama-graph.h                    |  8 ++-
+ src/models/qwen4exp.cpp              | 57 +++++++++++++-------
+ 4 files changed, 128 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c68021c76e38e8938b3b20645e7385ff776a3440..9449d52da24be9dba62e73f8cc9e255f06a55455 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -19603,7 +19603,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+         return true;
+     };
++    // where the sets start in new_order
++    std::vector<int> set_starts;
++
+     while (first_unused < graph->n_nodes) {
++        set_starts.push_back((int) new_order.size());
+         std::vector<int> current_set;
+ 
+         // Check for fusion patterns and avoid reordering them
+@@ -19745,7 +19749,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(x5_hc_mix_pattern);
+             continue;
+         }
+-        if (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, first_unused, &x5_gate, &x5_up, &x5_glu)) {
++        if (x5_moe_glu_opt && match_pattern(x5_moe_glu_pattern, first_unused) &&
++            ggml_vk_x5_moe_glu_pair(graph, first_unused, &x5_gate, &x5_up, &x5_glu)) {
+             // the alloc deps keep the activations alive until the GLU result is written
+             add_pattern_alloc_deps(x5_moe_glu_pattern, first_unused + (int) x5_moe_glu_pattern.size() - 1);
+             keep_pattern(x5_moe_glu_pattern);
+@@ -19815,7 +19820,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         // that we support (e.g. RMS_NORM + MUL).
+         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
+         // The goal is to not interleave real and view nodes in a way that breaks fusion.
+-        const int NUM_TO_CHECK = 20;
++        const int NUM_TO_CHECK = 40;
+         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
+             if (used[j]) {
+                 continue;
+@@ -19852,7 +19857,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+                 (x5_hc_opt && match_pattern(x5_hc_mix_pattern, j)) ||
+-                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j, &x5_gate, &x5_up, &x5_glu)) ||
++                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j,     &x5_gate, &x5_up, &x5_glu)) ||
++                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j - 1, &x5_gate, &x5_up, &x5_glu)) ||
+                 (x5_conv_opt && graph->nodes[j]->op == GGML_OP_CONCAT && ggml_vk_x5_conv_find(ctx, graph, j, false).span > 0)))) {
+                 continue;
+             }
+@@ -19860,6 +19866,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             if (x5_gate_fuse_opt && x5_gate_protected(j)) {
+                 continue;
+             }
++            // an activation that can be fused with the MUL that reads it waits for the other factor
++            if (graph->nodes[j]->op == GGML_OP_UNARY && ggml_node_get_use_count(graph, j) == 1) {
++                bool wait = false;
++                for (int k = j + 1; k < std::min(j + NUM_TO_CHECK, graph->n_nodes); ++k) {
++                    const ggml_tensor * mul = graph->nodes[k];
++                    if (mul->op == GGML_OP_MUL && (mul->src[0] == graph->nodes[j] || mul->src[1] == graph->nodes[j])) {
++                        const ggml_tensor * other = mul->src[0] == graph->nodes[j] ? mul->src[1] : mul->src[0];
++                        wait = !used[k] && other->op != GGML_OP_NONE && !is_scheduled(other) && ggml_vk_can_fuse_unary_mul(ctx, graph, j, k);
++                        break;
++                    }
++                }
++                if (wait) {
++                    continue;
++                }
++            }
+             bool ok = true;
+             for (int c = first_unused; c < j; ++c) {
+                 if (!used[c] &&
+@@ -19869,7 +19890,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
+-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD) &&
++                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD && (j == c+1 || (graph->nodes[j]->src[0] == graph->nodes[c] && empty_or_scheduled_between(c+1, j)))) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_ADD) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_UNARY)) {
+                     ok = false;
+@@ -20038,6 +20059,56 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             first_unused++;
+         }
+     }
++    // Sets that do not depend on each other run at the same time. Keep what they read allocated until the last of them
++    // is done, otherwise the allocator gives this memory to one of them, which then has to wait for the others.
++    std::vector<const ggml_tensor *> read, written; // by the sets since the last dependency
++    auto const &contains = [](const std::vector<const ggml_tensor *> & tensors, const ggml_tensor * tensor) {
++        return std::find(tensors.begin(), tensors.end(), tensor) != tensors.end();
++    };
++    auto const &keep_read = [&](ggml_tensor * last) {
++        if (written.size() > 1) {
++            for (const ggml_tensor * tensor : read) {
++                if (tensor->buffer == nullptr) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(tensor), last);
++                }
++            }
++        }
++        read.clear();
++        written.clear();
++    };
++    set_starts.push_back((int) new_order.size());
++    for (size_t k = 0; k + 1 < set_starts.size(); ++k) {
++        bool depends = false;
++        for (int i = set_starts[k]; i < set_starts[k + 1] && !depends; ++i) {
++            const ggml_tensor * node = new_order[i];
++            if (is_empty(node)) {
++                continue;
++            }
++            for (const ggml_tensor * src : node->src) {
++                depends = depends || (src && contains(written, base_of(src)));
++            }
++            depends = depends || (node->view_src && (contains(read, node->view_src) || contains(written, node->view_src)));
++        }
++        if (depends) {
++            keep_read(new_order[set_starts[k] - 1]);
++        }
++        for (int i = set_starts[k]; i < set_starts[k + 1]; ++i) {
++            const ggml_tensor * node = new_order[i];
++            if (is_empty(node)) {
++                continue;
++            }
++            written.push_back(base_of(node));
++            for (const ggml_tensor * src : node->src) {
++                if (src && !contains(read, base_of(src))) {
++                    read.push_back(base_of(src));
++                }
++            }
++        }
++    }
++    if (!new_order.empty()) {
++        keep_read(new_order.back());
++    }
++
+     // Replace the graph with the new order.
+     for (int i = 0; i < graph->n_nodes; ++i) {
+         graph->nodes[i] = new_order[i];
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8b8c27c0f8a2efd019769f2f118a60f3d391d414..b06e0112b97e874a6958f934a7b163f805557d8c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2382,7 +2382,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * side_branch) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2402,7 +2403,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        side_branch
+     );
+ }
+ 
+@@ -2429,7 +2431,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * side_branch) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2576,6 +2579,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
++    if (side_branch) {
++        ggml_build_forward_expand(gf, side_branch);
++    }
+ 
+     // benchmark only: the expert GEMMs use random ids, the router above is not changed
+     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 1b257592a0bcbd76efb8e7a79b74478483aa323d..e8603b26a4ccd144752ed5f3a9fe4feddf5276ec 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1283,6 +1283,8 @@ struct llm_graph_context {
+                      int   il) const;
+ 
+     // build MoE FFN without bias tensors
++    // side_branch: a tensor that does not depend on the experts, it goes into the graph right before them, so that
++    // backends can compute both at the same time
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+              ggml_tensor * gate_inp,
+@@ -1301,7 +1303,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * side_branch = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1326,7 +1329,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * side_branch = nullptr) const;
+ 
+     //
+     // inputs
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 4f5b0227646a2e3b15e0a7a44e785a2eed57f5a9..0a7f98289696ecd5270910608db445f11aeb2dc5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1188,9 +1188,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+-    ggml_tensor * sel_rows = nullptr;
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
+-
+     // Each query head packs the query and gate together.
+     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+             n_embd_head * 2, n_head,
+@@ -1232,6 +1229,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
++    ggml_tensor * sel_rows = nullptr;
++    ggml_tensor * sel = nullptr;
++    if (qsa) {
++        // q/k/v go into the graph before the long chain of the indexer, so that backends can compute both at the same time
++        for (ggml_tensor * t : { Qcur_full, Kcur, Vcur, Qcur, gate }) {
++            ggml_build_forward_expand(gf, t);
++        }
++        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il);
++    }
++
+     if (sel) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+     } else {
+@@ -1397,23 +1404,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+     // shared experts, as in the Qwen3Next reference
++    // They do not depend on the other experts. The first half goes into the graph before them and the second half next to
++    // them, because backends only look a few nodes ahead for something that can run at the same time.
++    ggml_tensor * ffn_shexp   = nullptr;
++    ggml_tensor * shared_gate = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
+@@ -1423,9 +1420,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         cb(ffn_shexp, "ffn_shexp", il);
+ 
+         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+         cb(shared_gate, "shared_expert_gate", il);
+ 
++        if (ffn_shexp->op == GGML_OP_MUL_MAT) {
++            ggml_build_forward_expand(gf, ffn_shexp->src[1]);
++        }
++        ggml_build_forward_expand(gf, shared_gate);
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            model.layers[il].ffn_gate_inp,
++            model.layers[il].ffn_up_exps,
++            model.layers[il].ffn_gate_exps,
++            model.layers[il].ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, model.layers[il].ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f, ffn_shexp);
++    cb(moe_out, "ffn_moe_out", il);
++
++    if (ffn_shexp != nullptr) {
+         shared_gate = ggml_sigmoid(ctx0, shared_gate);
+         cb(shared_gate, "shared_expert_gate_sigmoid", il);
+ 

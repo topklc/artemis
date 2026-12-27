@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toprak Kilic <git@toprakkilic.com>
+Date: Sun, 27 Dec 2026 06:24:35 -0500
+Subject: [PATCH] vulkan: expert kernels of generation up to 28 tokens instead
+ of 20
+
+They got faster with several blocks of rows per workgroup, so that the tile
+of prompt processing pays off later.
+
+Follow-ups on the 860M, 14 pairs: 22 tokens 223 -> 205 ms, 25: 234 -> 221,
+28: 244 -> 231. 32 tokens: no difference, 40 would be 15 ms slower. Mean KLD
+against batches of 512: 24 tokens 0.0223 -> 0.0162, 28: 0.0194 -> 0.0198.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 2 +-
+ tests/test-backend-ops.cpp           | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e687f0b14b79e54af3d80b8db34f772e046d924e..8116ed2512b1010b1fe83f2d26684b2ccccc7b8d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -371,7 +371,7 @@ vk_instance_t vk_instance;
+ 
+ // experts: up to this many tokens the kernels of generation (x5_mv.comp, 4 tokens per dispatch) beat the tile of
+ // prompt processing (x5_moe.comp), which takes over above it
+-static constexpr int64_t X5_MV_ID_MAX_TOKENS = 20;
++static constexpr int64_t X5_MV_ID_MAX_TOKENS = 28;
+ 
+ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context * ctx, const vk_buffer &buf, const VkDeviceSize offset) {
+     const VkDeviceSize range = std::min(VkDeviceSize{buf->size - offset},
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 66f1b00e881755053e4713e9c7d6a5b045d6aa2d..22faea11dcb14e8a544b67dbb7c548e46e0b41ba 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13705,9 +13705,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 16, 8, false, 2048, 4, 512, 1, true));
+     }
+ 
+-    // both sides of the switch from x5_mv.comp to the x5_moe tile at 20 tokens, with a partly filled dispatch or tile
++    // both sides of the switch from x5_mv.comp to the x5_moe tile at 28 tokens, with a partly filled dispatch or tile
+     for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M, GGML_TYPE_Q4_K}) {
+-        for (int n : {9, 15, 20, 21, 32}) {
++        for (int n : {9, 15, 20, 28, 29, 32}) {
+             for (int n_mats : {16, 128}) {
+                 test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, n_mats, 8, true,  64,  n, 2048));
+                 test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, n_mats, 8, false, 192, n, 512, 1, true));
