@@ -22,7 +22,7 @@ class Server:
         self.cmd = [
             os.path.abspath(binary),
             '-m', QWEN4 + '/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf',
-            '--ple', QWEN4 + '/Qwen4-35B-A3B-PLE-shared.gguf', '--alias', 'qwen4',
+            '--ple', QWEN4 + '/Qwen4-35B-A3B-PLE-Q8_0.gguf', '--alias', 'qwen4',
             '-ot', 'per_layer_token_embd=CPU', '-ngl', '99', '--no-host', '-lm', 'mmap',
             '-c', str(ctx), '-np', '2', '--kv-unified', '--jinja', '-fa', 'on',
             '--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0', '-b', '2048',
