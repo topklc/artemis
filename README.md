@@ -30,7 +30,7 @@ llama.cpp is unmodified commit f81a5a7 (2026-12-19).
 Needs Linux, git, cmake, ninja, a C++17 compiler, the Vulkan headers and loader, and `glslc`.
 
 ```
-git clone https://github.com/topklc/Artemis artemis
+git clone https://github.com/topklc/artemis
 cd artemis && ./setup.sh
 ```
 `setup.sh` downloads llama.cpp at the pinned commit into `llama.cpp/`, applies the patches and builds. By hand it is:
